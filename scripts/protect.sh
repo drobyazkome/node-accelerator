@@ -3103,6 +3103,7 @@ chmod +x /usr/local/sbin/na-fw-top-talkers
 # Поэтому panic — ОТДЕЛЬНАЯ таблица inet na_panic с приоритетом -3: после
 # crowdsec (-10) и ctguard (-5), но перед na_filter (0). Она только режет NEW
 # сверх ужесточённого потолка и снимается одной командой; na_filter не трогается.
+# TCP_PORTS и UDP_PORTS в protect.conf бывают словом none («осознанно пусто») — это не порт.
 cat > /usr/local/sbin/na-fw-panic <<'PANIC'
 #!/usr/bin/env bash
 # na-fw-panic on [--mult=N] | off | status
@@ -3178,7 +3179,7 @@ panic_on() {
     cl=$(d "$CONN_LIMIT")
 
     for p in ${TCP_PORTS//,/ }; do
-        [ -n "$p" ] || continue
+        [ -n "$p" ] && [ "$p" != none ] || continue
         # SSH и node-port из panic исключены намеренно: у SSH своя connect-flood
         # защита в na_filter, а срезанный node-port — это отвал панели от ноды
         # посреди атаки. Ужесточать имеет смысл клиентские порты.
@@ -3194,7 +3195,7 @@ panic_on() {
     done
 
     for p in ${UDP_PORTS//,/ }; do
-        [ -n "$p" ] || continue
+        [ -n "$p" ] && [ "$p" != none ] || continue
         local r="$ur" b="$ub"
         case ",${UDP_BULK_PORTS}," in *",${p},"*) r="$br"; b="$bb" ;; esac
         rules="$rules

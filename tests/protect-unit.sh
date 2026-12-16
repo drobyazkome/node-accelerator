@@ -28,6 +28,8 @@
 #      scanner_v4 drop; якорь scanner_v6 drop и блок ТСПУ за ним не сдвинуты.
 #  12. два маршрута по умолчанию (18.10.2026): выбор шлюза для priv-out дочитывает вывод
 #      ip до конца — ранний выход awk давал SIGPIPE, и protect падал с кодом 141.
+#  13. na-fw-panic (16.12.2026): none в TCP_PORTS/UDP_PORTS — «портов нет», а не порт;
+#      раньше nft отвергал `udp dport none` и аварийный режим не включался.
 #
 # Не требует root/сети/nft/systemd. Запуск: bash tests/protect-unit.sh
 # Проверить на старой версии:  NA_PROTECT_SH=<путь> bash tests/protect-unit.sh  (упадёт)
@@ -652,6 +654,53 @@ else
     check "priv-out исключает первый шлюз (лог и drop)" 2 "$(grep -cF 'ip daddr != 192.0.2.1 ip daddr {' "$f")"
     check "второй шлюз в правила не попал" 0 "$(grep -cF '192.0.2.254' "$f")"
     rm -f "$f"
+fi
+
+# ─── 13. na-fw-panic: слово none в списке портов ─────────────────────────────
+# vpn 16.12.2026: UDP_PORTS=none (портов UDP нет) na-fw-panic принимал за порт и писал
+# `udp dport none`; nft отвергал всю таблицу, аварийный режим не включался. Хелпер здесь
+# исполняется целиком; стаб nft, как настоящий, отвергает нечисловой dport, а принятый
+# файл сохраняет.
+echo "== 13. na-fw-panic: none в TCP_PORTS/UDP_PORTS — не порт =="
+P="$T/panic"; mkdir -p "$P/bin" "$P/etc" "$P/state" "$P/tmp"
+sed -n "/cat > \/usr\/local\/sbin\/na-fw-panic <<'PANIC'/,/^PANIC\$/p" "$PROTECT" | sed '1d;$d' \
+    | sed -e "s#/etc/node-accelerator#$P/etc#g" -e "s#/var/lib/node-accelerator#$P/state#g" \
+          -e "s#/tmp/na-panic#$P/tmp/na-panic#g" > "$P/na-fw-panic"
+if [[ ! -s "$P/na-fw-panic" ]]; then
+    checkf "в $PROTECT нет генератора na-fw-panic"
+else
+    cat > "$P/bin/nft" <<'NFTP'
+#!/usr/bin/env bash
+case "${1:-}" in
+    list) exit 1 ;;
+    -c) if grep -E 'dport' "$3" | grep -qvE 'dport [0-9]+ '; then echo "Error: Could not resolve service" >&2; exit 1; fi ;;
+    -f) cp "$2" "$NA_T_PANIC_OUT" ;;
+esac
+exit 0
+NFTP
+    chmod +x "$P/bin/nft"
+    # panic TCP UDP BULK → код возврата; применённый файл — $P/out.nft
+    panic() {
+        rm -f "$P/out.nft" "$P/tmp"/*
+        printf ': "${TCP_PORTS:=%s}"\n: "${UDP_PORTS:=%s}"\n: "${UDP_BULK_PORTS:=%s}"\n: "${SSH_PORT:=22}"\n: "${NODE_PORT:=2222}"\n' \
+            "$1" "$2" "$3" > "$P/etc/protect.conf"
+        local rc=0
+        env -u TCP_PORTS -u UDP_PORTS -u UDP_BULK_PORTS -u SSH_PORT -u NODE_PORT \
+            PATH="$P/bin:$PATH" NA_T_PANIC_OUT="$P/out.nft" "$WBASH" "$P/na-fw-panic" on > "$P/log" 2>&1 || rc=$?
+        echo "$rc"
+    }
+    # число правил TCP, UDP и правил с none в применённом файле
+    cnt() { if [[ -f "$P/out.nft" ]]; then echo "$(grep -c 'tcp dport' "$P/out.nft") $(grep -c 'udp dport' "$P/out.nft") $(grep -c 'dport none' "$P/out.nft")"; else echo "не применён"; fi; }
+    check "обычные порты: включается" 0 "$(panic 443,8443 443,2087 443)"
+    check "…по 4 правила на TCP-порт, по 2 на UDP" "8 4 0" "$(cnt)"
+    check "UDP_PORTS=none: включается" 0 "$(panic 443,8443 none none)"
+    check "…TCP-правила на месте, UDP нет" "8 0 0" "$(cnt)"
+    check "TCP_PORTS=none: включается" 0 "$(panic none 443 443)"
+    check "…UDP-правила на месте, TCP нет" "0 2 0" "$(cnt)"
+    check "UDP_BULK_PORTS=none: лимит UDP обычный (200/4)" "0 2" \
+          "$(panic 443 443 none) $(grep -cE 'udp dport 443 .*over 50/second' "$P/out.nft" 2>/dev/null || true)"
+    check "оба none: отказ, таблица не применяется" "1 не применён" "$(panic none none none) $(cnt)"
+    check "…с причиной" 1 "$(grep -c 'нет портов, которые имеет смысл ужесточать' "$P/log")"
 fi
 
 # ─── 6. v4.2: CROWDSEC_SCOPE — блок-листы только на SSH ───────────────────────

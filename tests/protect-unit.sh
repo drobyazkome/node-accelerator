@@ -416,6 +416,46 @@ else
     check "whois оборван timeout (124) — ничего и код ≠ 0" "rc=1" "$(wh 124)"
 fi
 
+# ─── 14. Хелпер na-scanner-update: фид резко вырос (21.12.2026) ────────────────
+# Лишняя сеть в scanner_v4 закрывает новые соединения её клиентов на всех портах, а
+# прежние предохранители берегли только свои адреса.
+echo "== 14. na-scanner-update: резкий рост фида — прошлый ответ =="
+awk '/^_(feed_volume|get_feed)\(\) \{/{f=1} f{print} f&&/^\}$/{f=0}' "$PROTECT" > "$T/feed.sh"
+if ! grep -q '^_get_feed()' "$T/feed.sh" || ! grep -q '^_feed_volume()' "$T/feed.sh"; then
+    checkf "нет _get_feed или _feed_volume в $PROTECT"
+else
+    F="$T/feed"; mkdir -p "$F/bin"
+    # curl: -o ФАЙЛ … URL; ответ — $F/resp, нет его — код 22
+    printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && o="$2"; shift; done\n[ -f "$FEED_RESP" ] || exit 22\ncat "$FEED_RESP" > "$o"\n' > "$F/bin/curl"
+    printf '#!/bin/sh\necho "$*" >> "$FEED_LOG"\n' > "$F/bin/logger"
+    chmod +x "$F/bin/curl" "$F/bin/logger"
+    fnets() { awk -v n="$1" -v l="$2" 'BEGIN { print "# фид"; for (i = 1; i <= n; i++) print "198.18." i ".0" l }'; }
+    # прогон: код, число записей взятого ответа, число записей кэша
+    fget() { : > "$F/log"; rm -f "$F/out"
+        env PATH="$F/bin:$PATH" FEED_RESP="$F/resp" FEED_LOG="$F/log" TAG=na-scanner "$WBASH" -uc \
+            ". '$T/feed.sh'; _get_feed https://feed.example.test/x '$F/cache' '$F/out'; echo rc=\$?" 2>&1 | paste -sd' ' -
+        echo "$(grep -c '^198' "$F/out" 2>/dev/null) $(grep -c '^198' "$F/cache" 2>/dev/null)"; }
+    fcase() { rm -f "$F/cache"; printf '%s\n' "$1" > "$F/cache"; printf '%s\n' "$2" > "$F/resp"; fget | paste -sd' ' -; }
+    rm -f "$F/cache"; fnets 200 /24 > "$F/resp"
+    check "первый ответ без кэша принят" "rc=0 200 200" "$(fget | paste -sd' ' -)"
+    check "40 → 61: взят прошлый ответ, кэш прежний" "rc=0 40 40" "$(fcase "$(fnets 40 '')" "$(fnets 61 '')")"
+    check "в журнале — числа и файл кэша" 1 \
+          "$(grep -cF "вырос с 40 до 61 записей, с 40 до 61 адресов — взят прошлый ответ (проверить и принять — удалить $F/cache)" "$F/log")"
+    check "второй прогон рост не принимает" "rc=0 40 40" "$(fget | paste -sd' ' -)"
+    rm -f "$F/cache"
+    check "кэш удалён — рост принят" "rc=0 61 61" "$(fget | paste -sd' ' -)"
+    fcase "$(fnets 40 '')" "$(fnets 40 /24)" >/dev/null
+    check "те же 40 записей, но /24 вместо /32 — отказ по адресам" 0 "$(grep -c '/24' "$F/out")"
+    check "40 → 60 принято: ровно полтора" "rc=0 60 60" "$(fcase "$(fnets 40 '')" "$(fnets 60 '')")"
+    check "5 → 24 принято: прибавка меньше 20" "rc=0 24 24" "$(fcase "$(fnets 5 '')" "$(fnets 24 '')")"
+    check "60 → 5: сокращение порог не судит" "rc=0 5 5" "$(fcase "$(fnets 60 '')" "$(fnets 5 '')")"
+    check "в кэше нет записей — ответ принят" "rc=0 200 200" "$(fcase '<html>' "$(fnets 200 /24)")"
+    fcase "$(fnets 40 '')" x >/dev/null; printf '%s\n' "$(fnets 40 '')" > "$F/cache"; rm -f "$F/resp"
+    check "фид недоступен — прошлый ответ, как раньше" "rc=0 40 40" "$(fget | paste -sd' ' -)"
+    rm -f "$F/cache"
+    check "нет ни ответа, ни кэша — код 1" "rc=1" "$(fget | head -1)"
+fi
+
 # ─── 7. PORTSCAN_SKIP_PORTS: анти-скан не считает клиентские порты ───────────
 # Порог 15 новых SYN в минуту ловил активных XHTTP-клиентов на 443/8444 и банил их на
 # час вместе с UDP; флот чинил гвард после каждого ре-рана скриптом node-baseline (vpn),

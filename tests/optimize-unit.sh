@@ -12,7 +12,8 @@
 #      записать, — отдельное предупреждение; работает и через `systemd-analyze cat-config`;
 #   2. ip_local_reserved_ports: LISTEN-порты xray (включая 127.0.0.1:10085) внутри
 #      эфемерного диапазона резервируются, резерв оператора не затирается, а порт, с которого
-#      xray ушёл, на ре-ране снимается;
+#      xray ушёл, на ре-ране снимается; ss отказал или процесса ноды не видно — прежний
+#      свой резерв остаётся (22.12.2026);
 #   3. net.ipv6.conf.all.forwarding больше не ставится (RA на ядерном SLAAC);
 #   4. снимок исходных значений sysctl — только при ПЕРВОМ применении, ре-ран его не портит;
 #      откат возвращает runtime (sysctl, маски RPS/XPS, THP) без ребута;
@@ -98,6 +99,7 @@ for f in $(cat "$NA_T/rec/sa-order"); do printf '# %s\n' "$f"; cat "$f"; echo; d
 SA
 cat > "$BIN/ss" <<'SS'
 #!/bin/sh
+[ -n "${NA_TEST_SS_FAIL:-}" ] && exit 1
 case "$*" in
   "-Htlnp") [ -f "$NA_T/ss-t" ] && cat "$NA_T/ss-t" ;;
   "-Hulnp") [ -f "$NA_T/ss-u" ] && cat "$NA_T/ss-u" ;;
@@ -251,6 +253,23 @@ printf 'Ip6InReceives                   	1000\nIp6OutForwDatagrams             	
 NA_IPV6_FORWARD=0 run_sysctl
 expect_not "NA_IPV6_FORWARD=0 — не ставим даже при трафике" grep -qE '^net\.ipv6\.conf\.all\.forwarding' "$F"
 kset net.ipv6.conf.all.forwarding 0; rm -f "$T/proc/net/snmp6"
+
+echo "== 1b4. ss отказал или процесса ноды не видно — свой резерв не сокращается (22.12.2026) =="
+# ре-ран в момент рестарта xray (или с отказавшим ss) отдавал порты ноды эфемерным исходящим
+printf '10086,10090\n' > "$T/state/reserved-ports.na"
+kset net.ipv4.ip_local_reserved_ports "10086,10090,20000-20010"
+mv "$T/ss-t" "$T/ss-t.keep"   # ss отвечает, но LISTEN процессов ноды нет
+run_sysctl
+expect "rc=0" test "$rc" -eq 0
+expect "xray не виден — 10086 и 10090 остались" grep -qE '^net.ipv4.ip_local_reserved_ports = 10086,10090,20000-20010$' "$F"
+expect "…состояние прежнее" grep -qx '10086,10090' "$T/state/reserved-ports.na"
+expect "…и сказано почему" grep -q 'процессов ноды не вижу' "$T/out"
+cp "$T/ss-t.keep" "$T/ss-t"
+NA_TEST_SS_FAIL=1 run_sysctl
+expect "ss отказал — резерв прежний" grep -qE '^net.ipv4.ip_local_reserved_ports = 10086,10090,20000-20010$' "$F"
+mv "$T/ss-t.keep" "$T/ss-t"
+run_sysctl
+expect "xray снова виден на 10086 — ушедший 10090 снят, как раньше" grep -qE '^net.ipv4.ip_local_reserved_ports = 10086,20000-20010$' "$F"
 
 echo "== 1c. сверка через systemd-analyze cat-config =="
 printf 'net.core.wmem_max = 4194304\n' > "$T/etc/sysctl.d/99-zz-ops.conf"

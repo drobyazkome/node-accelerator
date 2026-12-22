@@ -745,33 +745,74 @@ SREV
     chmod +x /usr/local/sbin/na-fw-safety-revert
 }
 
-arm_safety() {
+arm_safety() {   # arm_safety [секунды] [quiet] — по умолчанию SAFETY_DELAY с заголовком
     [[ "$DRY_RUN" == "1" ]] && return 0
-    title "Подстраховка от блокировки"
-    warn "Если SSH отвалится — через ${SAFETY_DELAY}s na_filter удалится И автозагрузка правил выключится (доступ вернётся, в т.ч. после ребута)."
+    local delay="${1:-$SAFETY_DELAY}"
+    if [[ -z "${2:-}" ]]; then
+        title "Подстраховка от блокировки"
+        warn "Если SSH отвалится — через ${delay}s na_filter удалится И автозагрузка правил выключится (доступ вернётся, в т.ч. после ребута)."
+    fi
     write_safety_revert
     if command -v systemd-run >/dev/null 2>&1; then
-        systemctl stop na-fw-safety.timer 2>/dev/null || true
-        systemd-run --quiet --unit=na-fw-safety --on-active="${SAFETY_DELAY}s" \
-            /usr/local/sbin/na-fw-safety-revert >/dev/null 2>&1 \
-            && { ok "safety: systemd-таймер na-fw-safety на ${SAFETY_DELAY}s"; return 0; }
+        # Перевзвод без окна (22.12.2026): таймер с тем же именем пересоздаётся только
+        # через stop, и прогон, убитый между stop и systemd-run, оставался бы после
+        # применения правил без страховки. Пока пересоздаётся na-fw-safety, срок держит
+        # запасной na-fw-safety-hold; итог — снова один na-fw-safety.
+        local bridge=0
+        systemctl is-active --quiet na-fw-safety.timer 2>/dev/null \
+            && _safety_timer na-fw-safety-hold "$delay" && bridge=1
+        if _safety_timer na-fw-safety "$delay"; then
+            systemctl stop na-fw-safety-hold.timer 2>/dev/null || true
+            ok "safety: systemd-таймер na-fw-safety на ${delay}s"; return 0
+        fi
+        [[ "$bridge" == 1 ]] && { ok "safety: запасной systemd-таймер na-fw-safety-hold на ${delay}s"; return 0; }
     fi
     # fallback (нет systemd-run): nohup-таймер. Стейт в $STATE_DIR (root-only), НЕ в общей
     # /tmp — убирает симлинк/TOCTOU через предсказуемый путь. SAFETY_DELAY и pid передаём
     # позиционными аргументами в sh -c (без интерполяции в строку оболочки).
     mkdir -p "$STATE_DIR"
-    local pidf="$STATE_DIR/na-fw-safety.pid" logf="$STATE_DIR/na-fw-safety.log"
-    [[ -f "$pidf" && ! -L "$pidf" ]] && { kill "$(cat "$pidf")" 2>/dev/null || true; }
+    local pidf="$STATE_DIR/na-fw-safety.pid" logf="$STATE_DIR/na-fw-safety.log" oldpid=""
+    [[ -f "$pidf" && ! -L "$pidf" ]] && oldpid="$(cat "$pidf" 2>/dev/null)"
     # 8>&- 9>&-: без них страховка держала бы обе блокировки — fleet-fw-apply (fd 8) и
     # protect.lock (fd 9) — до конца своего sleep, и следующий прогон отказывал бы
     # «уже идёт» (ревью Codex N2, 29.09)
     nohup sh -c 'sleep "$1"; /usr/local/sbin/na-fw-safety-revert 2>/dev/null; rm -f "$2"' \
-        _ "$SAFETY_DELAY" "$pidf" >"$logf" 2>&1 8>&- 9>&- &
+        _ "$delay" "$pidf" >"$logf" 2>&1 8>&- 9>&- &
     echo $! > "$pidf"
-    ok "safety: nohup pid $(cat "$pidf")"
+    # прежний — только после взвода нового, по той же причине, что запасной таймер выше
+    [[ -n "$oldpid" ]] && { kill "$oldpid" 2>/dev/null || true; }
+    ok "safety: nohup pid $(cat "$pidf") на ${delay}s"
+}
+_safety_timer() {   # _safety_timer <юнит> <секунды> — транзиентный таймер отката
+    systemctl stop "$1.timer" 2>/dev/null || true
+    systemd-run --quiet --unit="$1" --on-active="${2}s" /usr/local/sbin/na-fw-safety-revert >/dev/null 2>&1
+}
+# Страховка и долгие шаги после применения (22.12.2026). Таймер взводится перед nft -f,
+# а за применением идут зависимости и сетевые загрузки (11 ASN × RIPEstat/whois — минуты
+# при недоступных источниках): страховка снимала таблицу посреди удачного прогона, и
+# неинтерактивный прогон всё равно печатал «Готово» с кодом 0. Теперь перед каждым долгим
+# шагом таймер взводится заново на SAFETY_DELAY + бюджет шага: оборвётся прогон (потерян
+# SSH, убит) — страховка сработает не позже этого срока; снимать её на время загрузок
+# нельзя. Перед подтверждением — снова полный SAFETY_DELAY: время на проверку входа.
+SAFETY_ARMED=0
+# Сработала ли страховка: отметка safety-fired.last (применение правил её снимает), нет
+# таблицы или выключена автозагрузка (последнее — только под живым systemd).
+safety_fired() {
+    [[ -f "$STATE_DIR/safety-fired.last" ]] && return 0
+    nft -t list table inet na_filter >/dev/null 2>&1 || return 0
+    if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl is-enabled --quiet na-firewall.service 2>/dev/null || return 0
+    fi
+    return 1
+}
+safety_hold() {   # safety_hold <бюджет шага, с> — перевзвод перед долгим шагом
+    [[ "$SAFETY_ARMED" == "1" ]] || return 0
+    safety_fired && return 0   # уже сработала — поверх не взводим, итог скажет проверка в конце
+    arm_safety "$(( SAFETY_DELAY + $1 ))" quiet
 }
 disarm_safety() {
     systemctl stop na-fw-safety.timer 2>/dev/null || true
+    systemctl stop na-fw-safety-hold.timer 2>/dev/null || true   # запасной перевзвода, если прогон оборвался
     local pidf="$STATE_DIR/na-fw-safety.pid"
     [[ -f "$pidf" && ! -L "$pidf" ]] && { kill "$(cat "$pidf")" 2>/dev/null || true; rm -f "$pidf"; }
     rm -f /tmp/na-fw-safety.pid /tmp/na-fw-safety.log 2>/dev/null || true   # legacy-стейт старых версий
@@ -1162,6 +1203,18 @@ elif [[ "$FW_MODE" == "open" ]]; then
     [[ "$NODE_PORT_WHITELIST_ONLY" == "1" ]] && \
         info "FW_MODE=open: node-port правила не ставятся — NODE_PORT_WHITELIST_ONLY не действует (на 3x-ui порт(ы) ${NP_EFF} могут быть inbound'ом)"
 elif [[ "$NODE_PORT_WHITELIST_ONLY" == "1" ]]; then
+    # Порт агента в TCP_PORTS: общий accept TCP_RULES стоит в цепочке раньше node-port drop,
+    # и whitelist-only на нём не действует — порт открыт миру (22.12.2026). Отказ до
+    # применения, а не тихое исключение из TCP_PORTS: на живом узле порт может быть и
+    # клиентским (фолбэк 2222,3000 при молчащем агенте), и закрыть его за оператора —
+    # отрезать клиентов или панель; отказ оставляет прежние правила как есть.
+    for _p in ${NP_EFF//,/ }; do
+        if [[ ",${TCP_PORTS}," == *",${_p},"* ]]; then
+            err "NODE_PORT ${_p} входит в TCP_PORTS ($TCP_PORTS): общий accept стоит раньше whitelist-only, порт открыт миру. Убери ${_p} из TCP_PORTS, закрепи NODE_PORT=<порт агента> или NODE_PORT_WHITELIST_ONLY=0 — правила не тронуты"
+            exit 1
+        fi
+    done
+    unset _p
     # авто-допуск пиров: auto = вкл, когда whitelist-only ВЫВЕЛСЯ из WHITELIST;
     # явный NODE_PORT_WHITELIST_ONLY=1 — уважаем строгий intent (warn вместо допуска)
     NP_AUTOWL_ON=0
@@ -1170,6 +1223,15 @@ elif [[ "$NODE_PORT_WHITELIST_ONLY" == "1" ]]; then
         auto) [[ "$NPWL_SRC" == "auto" ]] && NP_AUTOWL_ON=1;;
     esac
     NP_FRESH="$(harvest_node_port_peers || true)"
+    # Сохранённые пиры остаются в наборе и без свежего сбора (22.12.2026): до rw7 первый
+    # прогон писал выведенное из auto значение 1 в protect.conf, следующий читал его как
+    # явный intent, и na_nodeport_wl_v4 пустел, хотя NODE_PORT_PEERS лежал в конфиге.
+    # Свежих пиров явный 1 по-прежнему не берёт; NODE_PORT_AUTOWL=0 — без пиров вовсе.
+    if [[ "$NP_AUTOWL_ON" != "1" && "$NODE_PORT_AUTOWL" != "0" && -n "$NODE_PORT_PEERS" ]]; then
+        add_npwl "$NODE_PORT_PEERS"
+        NODE_PORT_PEERS="$NPWL4${NPWL4:+${NPWL6:+,}}$NPWL6"
+        [[ -n "$NODE_PORT_PEERS" ]] && info "node-agent: сохранённые пиры панели остаются в na_nodeport_wl_*: $NODE_PORT_PEERS (новых при явном NODE_PORT_WHITELIST_ONLY=1 не беру)"
+    fi
     if [[ "$NP_AUTOWL_ON" == "1" ]]; then
         add_npwl "$NODE_PORT_PEERS"
         add_npwl "$NP_FRESH"
@@ -1881,6 +1943,7 @@ SAFETY_PRE=0
   || { [[ -f "$STATE_DIR/na-fw-safety.pid" ]] && kill -0 "$(cat "$STATE_DIR/na-fw-safety.pid" 2>/dev/null)" 2>/dev/null; }; } && SAFETY_PRE=1
 fw_busy_check
 arm_safety
+[[ "$DRY_RUN" == "1" ]] || SAFETY_ARMED=1
 if ! nft -f "$NFT_NEW"; then
     # Ядро отвергло транзакцию целиком — живая таблица осталась прежней. Взведённый сейфти
     # через SAFETY_DELAY снёс бы её И выключил автозагрузку: нода, которой ре-ран не
@@ -1976,6 +2039,8 @@ _dep_list=()
 [[ "$ENABLE_SCANNERS" == "1" && "$FW_MODE" != "skip" && "$SCANNER_ASN_SOURCE" != "ripestat" ]] && _dep_list+=(whois)
 [[ "$ENABLE_CTGUARD" == "1" ]] && _dep_list+=(conntrack)
 if [[ "${#_dep_list[@]}" -gt 0 ]]; then
+    # бюджет: update и install, каждый может ждать лок dpkg, плюс повтор и загрузка
+    safety_hold "$(( 4 * ${NA_APT_LOCK_TIMEOUT:-120} + 300 ))"
     apt_install "${_dep_list[@]}" || warn "не доустановил зависимости: ${_dep_list[*]}"
 fi
 
@@ -2086,31 +2151,64 @@ sort -u -o "$TMP/addr" "$TMP/addr"
 # тогда не ставится — протухший синк виден в na-diagnose.
 DNSC=/var/lib/node-accelerator/fleet-dns.cache
 V4RE='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
-: > "$TMP/v4"; : > "$TMP/v6"; : > "$TMP/dns.new"; unres=""; cached=""
+# Срок годности кэша (22.12.2026). До того адрес из кэша снова писался в кэш, и удалённая
+# AAAA-запись жила в na_fleet (полный accept) бессрочно. Строка кэша — «имя адрес время»,
+# время — последнее НАСТОЯЩЕЕ разрешение; чтение из кэша его не продлевает. Старая строка
+# «имя адрес» при первом чтении получает время «сейчас». Сроки два: DNS не ответил ни на
+# одно имя за тик — FLEET_DNS_MAX_AGE (7 суток: выходные без резолвера переживаем); DNS
+# живой, а семья имени пуста (NXDOMAIN, запись удалена) — FLEET_DNS_EMPTY_MAX_AGE (6 часов:
+# разовый сбой одного типа запроса переживаем, удалённую запись — нет). getent оба случая
+# отдаёт одним кодом 2, поэтому «живой» — разрешилось хоть одно имя этого тика.
+FLEET_DNS_MAX_AGE="${FLEET_DNS_MAX_AGE:-604800}"
+FLEET_DNS_EMPTY_MAX_AGE="${FLEET_DNS_EMPTY_MAX_AGE:-21600}"
+case "$FLEET_DNS_MAX_AGE" in ''|*[!0-9]*) FLEET_DNS_MAX_AGE=604800 ;; esac
+case "$FLEET_DNS_EMPTY_MAX_AGE" in ''|*[!0-9]*) FLEET_DNS_EMPTY_MAX_AGE=21600 ;; esac
+NOW="$(date +%s)"
+: > "$TMP/v4"; : > "$TMP/v6"; : > "$TMP/dns.new"; : > "$TMP/res"; unres=""; cached=""; stale=""; DNS_UP=0
+# первый проход — разрешение: живой ли DNS, видно только по всем именам тика
 while IFS= read -r a; do
     [ -n "$a" ] || continue
     if printf '%s' "$a" | grep -qE "$V4RE"; then echo "$a" >> "$TMP/v4"; continue; fi
     if printf '%s' "$a" | grep -qE '^[0-9a-fA-F:]+$' && printf '%s' "$a" | grep -q ':'; then echo "$a" >> "$TMP/v6"; continue; fi
-    r4="$(getent ahostsv4 "$a" 2>/dev/null | awk '{print $1}' | grep -E "$V4RE" | sort -u)"
-    r6="$(getent ahostsv6 "$a" 2>/dev/null | awk '{print $1}' | grep -E '^[0-9a-fA-F:]+$' | grep ':' | sort -u)"
-    # Кэш — по каждой семье отдельно: до 29.09 он читался, только когда не разрешилось
-    # ничего, и отказ AAAA при живом A выкидывал IPv6 узла из набора со штампом успеха
-    # (ревью Codex N2). Взятое из кэша — не полный успех: штамп тогда не ставится.
-    if [ -r "$DNSC" ]; then
-        c=""
-        if [ -z "$r4" ]; then
-            r4="$(awk -v h="$a" '$1==h && $2 !~ /:/ {print $2}' "$DNSC")"; [ -n "$r4" ] && c="$c v4"
-        fi
-        if [ -z "$r6" ]; then
-            r6="$(awk -v h="$a" '$1==h && $2 ~ /:/ {print $2}' "$DNSC")"; [ -n "$r6" ] && c="$c v6"
-        fi
-        [ -n "$c" ] && cached="$cached $a(${c# })"
-    fi
-    [ -n "$r4$r6" ] || { unres="$unres $a"; continue; }
-    for x in $r4; do echo "$x" >> "$TMP/v4"; echo "$a $x" >> "$TMP/dns.new"; done
-    for x in $r6; do echo "$x" >> "$TMP/v6"; echo "$a $x" >> "$TMP/dns.new"; done
+    r4="$(getent ahostsv4 "$a" 2>/dev/null | awk '{print $1}' | grep -E "$V4RE" | sort -u | paste -sd' ' -)"
+    r6="$(getent ahostsv6 "$a" 2>/dev/null | awk '{print $1}' | grep -E '^[0-9a-fA-F:]+$' | grep ':' | sort -u | paste -sd' ' -)"
+    [ -n "$r4$r6" ] && DNS_UP=1
+    printf '%s|%s|%s\n' "$a" "$r4" "$r6" >> "$TMP/res"
 done < "$TMP/addr"
-[ -n "$cached" ] && logger -t "$TAG" "DNS не ответил, взято из кэша:$cached — штамп не ставлю"
+MAXAGE="$FLEET_DNS_MAX_AGE"; [ "$DNS_UP" = 1 ] && MAXAGE="$FLEET_DNS_EMPTY_MAX_AGE"
+# из_кэша <имя> <v4|v6> — «адрес время» не старше MAXAGE; просроченные — в stdout с «-»
+from_cache() {
+    [ -r "$DNSC" ] || return 0
+    awk -v h="$1" -v f="$2" -v now="$NOW" -v max="$MAXAGE" '
+        $1 == h && ((f == "v6") == ($2 ~ /:/)) {
+            t = ($3 ~ /^[0-9]+$/) ? $3 : now
+            if (now - t <= max) print $2, t; else print "-", $2 }' "$DNSC"
+}
+# Кэш — по каждой семье отдельно: до 29.09 он читался, только когда не разрешилось
+# ничего, и отказ AAAA при живом A выкидывал IPv6 узла из набора со штампом успеха
+# (ревью Codex N2). Взятое из кэша — не полный успех: штамп тогда не ставится.
+while IFS='|' read -r a r4 r6; do   # «|», не таб: пробельный IFS склеил бы пустое поле
+    c=""; got=""
+    for fam in v4 v6; do
+        if [ "$fam" = v4 ]; then live="$r4"; else live="$r6"; fi
+        if [ -n "$live" ]; then
+            for x in $live; do echo "$x" >> "$TMP/$fam"; echo "$a $x $NOW" >> "$TMP/dns.new"; done
+            got=1; continue
+        fi
+        while read -r x t; do
+            [ -n "$x" ] || continue
+            if [ "$x" = "-" ]; then stale="$stale $a($t)"; continue; fi
+            echo "$x" >> "$TMP/$fam"; echo "$a $x $t" >> "$TMP/dns.new"; got=1
+            case "$c" in *"$fam"*) ;; *) c="$c $fam" ;; esac
+        done <<EOC
+$(from_cache "$a" "$fam")
+EOC
+    done
+    [ -n "$c" ] && cached="$cached $a(${c# })"
+    [ -n "$got" ] || unres="$unres $a"
+done < "$TMP/res"
+[ -n "$cached" ] && logger -t "$TAG" "не разрешилось, взято из кэша:$cached — штамп не ставлю"
+[ -n "$stale" ] && logger -t "$TAG" "кэш DNS старше $MAXAGE с ($([ "$DNS_UP" = 1 ] && echo 'DNS живой, записи нет' || echo 'DNS не отвечает')) — без них:$stale"
 [ -n "$unres" ] && logger -t "$TAG" "не разрешены и нет в кэше:$unres — без них, штамп не ставлю"
 V4="$(grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' "$TMP/v4" 2>/dev/null | sort -u | paste -sd, -)"
 V6="$(grep -E '^[0-9a-fA-F:]+$' "$TMP/v6" 2>/dev/null | grep ':' | sort -u | paste -sd, -)"
@@ -2166,6 +2264,7 @@ WantedBy=timers.target
 EOF
     systemctl daemon-reload
     systemctl enable --now na-fleet-sync.timer >/dev/null 2>&1 || true
+    safety_hold 600   # запрос 15 с, дальше getent по каждому имени — при мёртвом DNS долго
     /usr/local/sbin/na-fleet-sync >/dev/null 2>&1 || true
     ok "fleet-sync включён (интервал $FLEET_SYNC_INTERVAL). Лог: journalctl -t na-fleet-sync"
 fi
@@ -2267,6 +2366,7 @@ WantedBy=timers.target
 EOF
     systemctl daemon-reload
     systemctl enable --now na-blocklist.timer >/dev/null 2>&1 || true
+    safety_hold 420   # до пяти фидов по 70 с (connect 10 + max-time 60)
     /usr/local/sbin/na-blocklist-update "$BLOCK_TOR" >/dev/null 2>&1 || true
     ok "блоклисты включены (обновление $BLOCKLIST_REFRESH). Лог: journalctl -t na-blocklist"
 fi
@@ -2511,8 +2611,17 @@ _get_feed() {
     # Код curl отдельно от grep: обрыв (18) после первых строк раньше проходил
     # как полный фид (ревью Codex 25.09). Отказ — прошлый удачный ответ.
     if curl -fsSL --connect-timeout 10 --max-time 60 -o "$out" "$u" 2>/dev/null && [ -s "$out" ]; then
+        # Ответ без единой записи v4 (HTTP 200 со страницей ошибки) — не ответ (22.12.2026):
+        # раньше он заменял кэш, и порог роста в следующий раз сравнивал с нулём
+        read -r n a <<<"$(_feed_volume "$out")"
+        if [ "${n:-0}" -lt 1 ]; then
+            if [ -s "$k" ]; then
+                cp -f "$k" "$out"; logger -t "$TAG" "фид $u ответил без записей — взят прошлый ответ"; return 0
+            fi
+            logger -t "$TAG" "фид $u ответил без записей, кэша нет"; return 1
+        fi
         if [ -s "$k" ]; then
-            read -r n a <<<"$(_feed_volume "$out")"; read -r n0 a0 <<<"$(_feed_volume "$k")"
+            read -r n0 a0 <<<"$(_feed_volume "$k")"
             if [ "$n0" -gt 0 ] && { { [ $((n * 100)) -gt $((n0 * 150)) ] && [ $((n - n0)) -ge 20 ]; } \
                  || { [ $((a * 100)) -gt $((a0 * 150)) ] && [ $((a - a0)) -ge 4096 ]; }; }; then
                 cp -f "$k" "$out"
@@ -2539,14 +2648,28 @@ if [ "$FEEDS" = "1" ]; then
         n_feed=$((n_feed + $(printf '%s\n' "$got" | grep -c . || echo 0)))
     done
 fi
-[ -r "$CUSTOM" ] && grep -vE '^\s*#|^\s*$' "$CUSTOM" >> "$TMP/v4.raw"
+# custom-файл — по семействам (22.12.2026): раньше он шёл целиком в v4.raw, IPv6-строка
+# custom-tspu.txt ломала арифметику ip2int в фильтре, а tspu_v6 не наполнялся. v6 из
+# своего файла — не короче /32 (у v6 нет проверки protected, как у v4).
+CUSTOM_OK=0; n_bad=0
+if [ -r "$CUSTOM" ]; then
+    CUSTOM_OK=1
+    sed -E 's/#.*$//; s/[[:space:]]+//g' "$CUSTOM" | awk 'NF' > "$TMP/custom"
+    grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]+)?$' "$TMP/custom" >> "$TMP/v4.raw"
+    grep -E '^[0-9a-fA-F:]+(/[0-9]+)?$' "$TMP/custom" | grep ':' | sed -E '/\//!s/$/\/128/' \
+      | awk -F/ '$2 >= 32 && $2 <= 128' >> "$TMP/v6.raw"
+fi
 
 # ── фильтрация ───────────────────────────────────────────────────────────────
 n_wide=0; n_prot=0; n_split=0
 : > "$TMP/v4.clean"
 while read -r c; do
     [ -n "$c" ] || continue
-    case "$c" in */*) len="${c#*/}" ;; *) c="$c/32"; len=32 ;; esac
+    case "$c" in */*) ;; *) c="$c/32" ;; esac
+    # до арифметики: строка не v4/длина — мимо, а не ошибка выражения посреди цикла
+    [[ "$c" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]] || { n_bad=$((n_bad+1)); continue; }
+    len="${c#*/}"
+    [ "$len" -le 32 ] || { n_bad=$((n_bad+1)); continue; }
     [ "$len" -ge "$MIN_PREFIXLEN" ] 2>/dev/null || { n_wide=$((n_wide+1)); continue; }
     case "$c" in 0.*|10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*|22[4-9].*|23[0-9].*|24[0-9].*|25[0-5].*) continue ;; esac
     if [ "$NPROT" -gt 0 ] && covers_protected "$c"; then
@@ -2567,12 +2690,18 @@ grep -E '^[0-9a-fA-F:]+/[0-9]+$' "$TMP/v6.raw" 2>/dev/null | sort -u > "$TMP/v6.
 N4="$(grep -c . "$TMP/v4.clean" 2>/dev/null)"; N4="${N4:-0}"
 N6="$(grep -c . "$TMP/v6.clean" 2>/dev/null)"; N6="${N6:-0}"
 [ "$N4" -gt 0 ] || { logger -t "$TAG" "0 v4-записей (ASN=${n_asn}, фиды=${n_feed}) — last-known-good"; exit 0; }
+[ "$n_bad" -gt 0 ] && logger -t "$TAG" "строк не v4-префикс: ${n_bad} — пропущены"
+# v6: «список опустел» — не «источник не ответил». Пустой v6 очищает набор, только если
+# v6-источник этого тика ответил: custom-файл прочитан или разрешён хоть один ASN (живьём
+# или из кэша); иначе набор прежний. До 22.12.2026 при N6=0 старый набор не очищался.
+V6_SRC_OK=0; { [ "$CUSTOM_OK" = 1 ] || [ "$n_asn" -gt 0 ]; } && V6_SRC_OK=1
+HAVE_V6=0; nft list set inet na_filter "${SETN}_v6" >/dev/null 2>&1 && HAVE_V6=1
 {
     echo "flush set inet na_filter ${SETN}_v4"
     echo "add element inet na_filter ${SETN}_v4 { $(paste -sd, "$TMP/v4.clean") }"
-    if [ "$N6" -gt 0 ]; then
+    if [ "$HAVE_V6" = 1 ] && { [ "$N6" -gt 0 ] || [ "$V6_SRC_OK" = 1 ]; }; then
         echo "flush set inet na_filter ${SETN}_v6"
-        echo "add element inet na_filter ${SETN}_v6 { $(paste -sd, "$TMP/v6.clean") }"
+        [ "$N6" -gt 0 ] && echo "add element inet na_filter ${SETN}_v6 { $(paste -sd, "$TMP/v6.clean") }"
     fi
 } > "$TMP/sc.nft"
 if nft -f "$TMP/sc.nft" 2>/dev/null; then
@@ -2618,16 +2747,19 @@ EOF
     # после каждого ребута какое-то время стоит с пустым scanner_*: сеты nft не
     # переживают перезагрузку, а таймер приходит по своему расписанию (замерено на
     # живой ноде: ~12 минут открытого окна).
+    # Только After, без Wants (22.12.2026): сработавшая страховка выключает na-firewall, а
+    # Wants= поднимал его при ребуте снова — отвергнутые правила возвращались и закрывали
+    # вход. Таблицы нет — восстанавливать некуда: «-», юнит не падает. При обычной загрузке
+    # na-firewall включён сам (WantedBy=multi-user.target), After= ставит нас за ним.
     cat > /etc/systemd/system/na-scanner-restore.service <<'EOF'
 [Unit]
 Description=node-accelerator: restore scanner blocklist from cache at boot
 After=na-firewall.service nftables.service
-Wants=na-firewall.service
 ConditionPathExists=/var/lib/node-accelerator/scanner-cache.nft
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/sbin/nft -f /var/lib/node-accelerator/scanner-cache.nft
+ExecStart=-/usr/sbin/nft -f /var/lib/node-accelerator/scanner-cache.nft
 ExecStart=-/usr/sbin/nft -f /var/lib/node-accelerator/scanner-cache-tspu.nft
 [Install]
 WantedBy=multi-user.target
@@ -2641,9 +2773,14 @@ EOF
     # повторная попытка, а если и она пустая — предупреждение, а не тихий успех.
     _sc_count() { nft -j list set inet na_filter scanner_v4 2>/dev/null \
         | jq '[.nftables[].set.elem[]?] | length' 2>/dev/null || echo 0; }
+    # бюджет прогона: на ASN — RIPEstat с повтором и whois с добивкой, плюс фид
+    _n_asn="$(grep -cE '^[[:space:]]*AS[0-9]+' "$CONF_DIR/scanner-asns.txt" 2>/dev/null || true)"
+    _sc_budget=$(( ${_n_asn:-0} * (2 * RIPESTAT_TIMEOUT + WHOIS_TIMEOUT + 10) + 180 ))
+    safety_hold "$_sc_budget"
     /usr/local/sbin/na-scanner-update >/dev/null 2>&1 || true
     _sc4="$(_sc_count)"
     if [[ "${_sc4:-0}" -lt 1 ]]; then
+        safety_hold "$_sc_budget"
         /usr/local/sbin/na-scanner-update >/dev/null 2>&1 || true
         _sc4="$(_sc_count)"
     fi
@@ -2946,7 +3083,50 @@ fam_of() {   # fam_of <адрес> → 4|6; rc=1 — не адрес
     elif [[ "$1" =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ && "$1" == *:* ]]; then echo 6
     else return 1; fi
 }
-norm() { local a="$1"; a="${a%/32}"; [[ "$a" == *:* ]] && a="${a%/128}"; printf '%s' "$a"; }
+# Нормализация по семейству (22.12.2026): /32 снимается только у v4 — у v6 это сеть, и
+# `allow add 2001:db8::/32` раньше превращался в один адрес; у v6 снимается /128.
+norm() { local a="$1"; if [[ "$a" == *:* ]]; then a="${a,,}"; a="${a%/128}"; else a="${a%/32}"; fi; printf '%s' "$a"; }
+# Ключ сравнения: norm + v6 в полной записи. `allow del 1.2.3.4` не находил в protect.conf
+# запись 1.2.3.4/32 (и 2001:db8::1 — 2001:DB8:0::1/128): из файла адрес уходил, в конфиге
+# оставался, и следующий protect возвращал полный доступ.
+wl_key() {
+    local a p="" h l g out="" i
+    local -a hg=() lg=() all=()
+    a="$(norm "$1")"
+    [[ "$a" == *:* ]] || { printf '%s' "$a"; return 0; }
+    [[ "$a" == */* ]] && { p="/${a#*/}"; a="${a%%/*}"; }
+    if [[ "$a" == *::* ]]; then
+        h="${a%%::*}"; l="${a#*::}"
+        [[ -n "$h" ]] && IFS=: read -ra hg <<<"$h"
+        [[ -n "$l" ]] && IFS=: read -ra lg <<<"$l"
+        all=(${hg[@]+"${hg[@]}"})
+        for (( i = ${#hg[@]} + ${#lg[@]}; i < 8; i++ )); do all+=(0); done
+        all+=(${lg[@]+"${lg[@]}"})
+    else
+        IFS=: read -ra all <<<"$a"
+    fi
+    for g in "${all[@]}"; do
+        [[ "$g" =~ ^[0-9a-f]{1,4}$ ]] || { printf '%s' "$(norm "$1")"; return 0; }   # ::ffff:1.2.3.4 и прочее — как есть
+        out+="${out:+:}$(printf '%04x' "0x$g")"
+    done
+    printf '%s%s' "$out" "$p"
+}
+wl_drop() {   # wl_drop <ключ> — stdin без записей с этим ключом (по строке на запись)
+    local x
+    while IFS= read -r x; do
+        x="${x//[[:space:]]/}"; [[ -n "$x" ]] || continue
+        [[ "$(wl_key "$x")" == "$1" ]] || printf '%s\n' "$x"
+    done
+    return 0
+}
+wl_has() {    # wl_has <ключ> — есть ли в stdin запись с этим ключом; stdin читается целиком
+    local x hit=1
+    while IFS= read -r x; do
+        x="${x//[[:space:]]/}"; [[ -n "$x" ]] || continue
+        [[ "$(wl_key "$x")" == "$1" ]] && hit=0
+    done
+    return "$hit"
+}
 nonempty() { grep -v '^$' || true; }   # под pipefail пустой вход — не ошибка
 conf_list() { sed -nE 's/^: "\$\{WHITELIST:?=([^}]*)\}".*/\1/p' "$CONF" 2>/dev/null | tail -1; }
 conf_set() {   # conf_set <csv> — переписать WHITELIST= в protect.conf (none = пусто)
@@ -2990,7 +3170,7 @@ case "$cmd" in
         fi
         cur="$(conf_list)"; [[ "$cur" == none ]] && cur=""
         e4="$(file_elems 4)"; e6="$(file_elems 6)"
-        live_add=(); live_del=()
+        live_add=(); live_del=(); del_keys=()
         for a in "$@"; do
             fam="$(fam_of "$a")" || die "'$a' — не IPv4/IPv6/CIDR"
             a="$(norm "$a")"
@@ -3000,14 +3180,21 @@ case "$cmd" in
                 (( pfx >= deny_lt )) || die "'$a' — слишком широко для whitelist (полный обход защиты для огромного диапазона)"
                 (( pfx >= warn_lt )) || echo "[!] $a — это ПОЛНЫЙ обход защиты для всего диапазона; сузь до хостов, если можно" >&2
             fi
+            k="$(wl_key "$a")"
             if [[ "$sub" == add ]]; then
-                [[ ",$cur," == *",$a,"* ]] || cur+="${cur:+,}$a"
+                wl_has "$k" <<<"${cur//,/$'\n'}" || cur+="${cur:+,}$a"
                 if [[ "$fam" == 4 ]]; then e4+=$'\n'"$a"; else e6+=$'\n'"$a"; fi
                 live_add+=("$fam $a")
             else
-                cur="$(tr ',' '\n' <<<"$cur" | grep -vxF -- "$a" | paste -sd, - || true)"
-                if [[ "$fam" == 4 ]]; then e4="$(grep -vxF -- "$a" <<<"$e4" || true)"; else e6="$(grep -vxF -- "$a" <<<"$e6" || true)"; fi
-                live_del+=("$fam $a")
+                cur="$(wl_drop "$k" <<<"${cur//,/$'\n'}" | paste -sd, - || true)"
+                if [[ "$fam" == 4 ]]; then e4="$(wl_drop "$k" <<<"$e4")"; else e6="$(wl_drop "$k" <<<"$e6")"; fi
+                live_del+=("$fam $a"); del_keys+=("$k")
+            fi
+        done
+        # удалённого не должно остаться ни в конфиге, ни в файле — до записи хоть чего-то
+        for k in ${del_keys[@]+"${del_keys[@]}"}; do
+            if wl_has "$k" <<<"${cur//,/$'\n'}"$'\n'"$e4"$'\n'"$e6"; then
+                die "запись, равная удаляемой ($k), осталась в whitelist — ничего не тронуто"
             fi
         done
         # 1) файл автозагрузки: обе строки сразу, nft -c ДО замены — не прошло, ничего не тронуто
@@ -3392,6 +3579,9 @@ EOF
 # none-ключи возвращаем словом none (иначе следующий прогон взял бы встроенный дефолт);
 # SSH_PORT пишем, только если он задан оператором — автодетект каждый прогон делает заново.
 for _k in $NA_NONE_KEYS; do printf -v "$_k" '%s' none; done
+# whitelist-only, выведенный из auto, сохраняем словом auto (22.12.2026): сохранённая 1
+# читалась следующим прогоном как явный выбор и выключала авто-допуск пиров панели
+[[ "$NPWL_SRC" == "auto" ]] && NODE_PORT_WHITELIST_ONLY=auto
 _ssh_key=""; [[ " $NA_EXPLICIT_KEYS " == *" SSH_PORT "* ]] && _ssh_key=SSH_PORT
 [[ -n "$NA_SSH_SAVE" && -z "$_ssh_key" ]] && { _ssh_key=SSH_PORT; SSH_PORT="$NA_SSH_SAVE"; }
 export NA_EXPLICIT_KEYS
@@ -3416,6 +3606,14 @@ if [[ "$FW_MODE" == "skip" ]]; then
     echo
     ok "Готово. Файрвол не ставился (FW_MODE=skip). Решишь закрыть порты — инструкция выше, либо ре-ран с FW_MODE=strict. Статус CrowdSec: na-fw-status"
 else
+    # Страховка могла сработать за долгими шагами после применения: «Готово» без таблицы —
+    # ложь, а неинтерактивный прогон не переспросит (22.12.2026)
+    if [[ "$SAFETY_ARMED" == "1" ]] && safety_fired; then
+        err "Сейфти УЖЕ сработал (таблицы na_filter нет или автозагрузка выключена) — защиты сейчас нет. Прогони protect заново (SAFETY_DELAY=… побольше)."
+        exit 1
+    fi
+    # полный SAFETY_DELAY — с этой минуты, а не с применения правил
+    [[ "$SAFETY_ARMED" == "1" ]] && arm_safety "$SAFETY_DELAY" quiet
     title "Подтверждение (защита от самоблокировки)"
     echo "  Открой НОВОЕ окно и проверь: ssh root@<этот сервер>"
     if [[ -n "$ADMIN_IP" ]]; then
@@ -3428,11 +3626,12 @@ else
         read -r -p "Соединение работает? [y/N]: " c
         if [[ "$c" =~ ^[yYдД] ]]; then
             disarm_safety
-            # сейфти мог сработать, пока шли установки модулей: «защита активна» без таблицы — ложь
-            if nft -t list table inet na_filter >/dev/null 2>&1; then
+            # сейфти мог сработать, пока оператор отвечал: «защита активна» без таблицы — ложь
+            if ! safety_fired; then
                 ok "Сейфти-таймер снят. Защита активна."
             else
                 err "Сейфти-таймер УЖЕ сработал (таблицы na_filter нет, автозагрузка выключена) — защиты сейчас нет. Прогони protect заново (SAFETY_DELAY=… побольше)."
+                exit 1
             fi
         else
             warn "Сейфти оставлен: через ${SAFETY_DELAY}s na_filter удалится сам."

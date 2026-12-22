@@ -10,7 +10,9 @@
 #   2. секреты РЕАЛЬНО отправляются — через файл заголовков (-H @file);
 #   3. в journald пишется URL без userinfo (README предлагает basic-auth для NODES_URL);
 #   4. при заданном Caddy-токене редиректы не следуются (--max-redirs 0, без -L);
-#   5. разобранные адреса доезжают до nft-транзакции.
+#   5. разобранные адреса доезжают до nft-транзакции;
+#   6. кэш DNS со сроком годности (22.12.2026): чтение не продлевает, удалённая запись
+#      при живом DNS уходит через 6 ч, при мёртвом — через 7 суток.
 #
 # Не требует root/сети/systemd. Запуск: bash tests/fleet-sync-unit.sh
 set -euo pipefail
@@ -75,6 +77,8 @@ export PATH="$T/bin:$PATH"
 fail=0
 check()   { if [ "$1" = 0 ]; then echo "  ✔ $2"; else echo "  ✘ $2"; fail=1; fi; }
 nocontain() { if grep -qF "$2" "$1" 2>/dev/null; then return 1; else return 0; fi; }
+# chk "описание" команда… — неудача отмечается, а не обрывает тест (set -e)
+chk() { local d="$1"; shift; if "$@"; then check 0 "$d"; else check 1 "$d"; fi; }
 
 # ── Кейс 1: NODES_URL с basic-auth + Caddy-токен ────────────────────────────────
 echo "== NODES_URL (basic-auth в URL) + CADDY_AUTH_API_TOKEN =="
@@ -96,7 +100,7 @@ grep -qF '203.0.113.10' "$REC/nft.applied"; check $? "адреса доехал�
 grep -qF '203.0.113.11' "$REC/nft.applied"; check $? "CRLF-строка распарсилась"
 grep -qF '2001:db8::42' "$REC/nft.applied"; check $? "IPv6-адрес попал в na_fleet_v6"
 nocontain "$REC/nft.applied" '# комментарий'; check $? "комментарии отфильтрованы"
-[ -f "$T/state/fleet-sync.last" ]; check $? "штамп успешного синка проставлен"
+chk "штамп успешного синка проставлен" [ -f "$T/state/fleet-sync.last" ]
 
 # ── Кейс 2: /api/nodes по Bearer ────────────────────────────────────────────────
 echo "== REMNAWAVE_URL + REMNAWAVE_TOKEN (Bearer) =="
@@ -116,7 +120,7 @@ echo "== источник недоступен → last-known-good =="
 rm -f "$REC"/curl.* "$REC"/logger.out "$REC"/nft.applied
 printf '#!/bin/sh\nprintf "503"\nexit 0\n' > "$T/bin/curl"; chmod +x "$T/bin/curl"
 bash "$T/na-fleet-sync"
-[ ! -f "$REC/nft.applied" ]; check $? "при HTTP 503 nft-транзакция не выполняется"
+chk "при HTTP 503 nft-транзакция не выполняется" [ ! -f "$REC/nft.applied" ]
 grep -qF 'last-known-good' "$REC/logger.out"; check $? "в лог ушёл fail-safe last-known-good"
 
 # ── Кейс 4: сета na_fleet_v6 на узле нет ───────────────────────────────────────
@@ -150,7 +154,7 @@ exit 0
 NFT4
 chmod +x "$T/bin/nft"
 bash "$T/na-fleet-sync"
-[ -f "$REC/nft.applied" ]; check $? "транзакция применилась, несмотря на отсутствие v6"
+chk "транзакция применилась, несмотря на отсутствие v6" [ -f "$REC/nft.applied" ]
 grep -qF '203.0.113.10' "$REC/nft.applied"; check $? "адреса v4 доехали"
 nocontain "$REC/nft.applied" 'na_fleet_v6'; check $? "v6 не упомянут в транзакции"
 nocontain "$REC/logger.out" 'nft apply не прошёл'; check $? "нет ложного отказа в логе"
@@ -189,7 +193,7 @@ reset5() { rm -f "$REC"/logger.out "$REC"/nft.applied "$REC"/curl.rc "$REC"/dns.
 echo "== оборванная передача: HTTP 200, curl 18 → last-known-good =="
 reset5; echo 18 > "$REC/curl.rc"
 bash "$T/na-fleet-sync"
-[ ! -f "$REC/nft.applied" ]; check $? "огрызок списка не применён"
+chk "огрызок списка не применён" [ ! -f "$REC/nft.applied" ]
 grep -qF 'curl=18' "$REC/logger.out"; check $? "в логе код curl, а не только HTTP"
 
 echo "== имя хоста разрешилось → в наборе и в кэше DNS =="
@@ -197,7 +201,7 @@ reset5; rm -f "$T/state/fleet-dns.cache"
 bash "$T/na-fleet-sync"
 grep -qF '203.0.113.77' "$REC/nft.applied"; check $? "адрес relay.example.net в транзакции"
 grep -qF 'relay.example.net 203.0.113.77' "$T/state/fleet-dns.cache"; check $? "разрешение сохранено в кэш"
-[ -f "$T/state/fleet-sync.last" ]; check $? "полный список — штамп стоит"
+chk "полный список — штамп стоит" [ -f "$T/state/fleet-sync.last" ]
 
 echo "== DNS отказал → адрес из кэша, узел не выпал =="
 reset5; touch "$REC/dns.down"
@@ -214,20 +218,69 @@ bash "$T/na-fleet-sync"
 grep -qF '203.0.113.77' "$REC/nft.applied"; check $? "IPv4 — живой"
 grep -qF '2001:db8::77' "$REC/nft.applied"; check $? "IPv6 — из кэша, не выпал"
 grep -qF 'relay.example.net(v6)' "$REC/logger.out"; check $? "в логе — какая семья взята из кэша"
-[ ! -f "$T/state/fleet-sync.last" ]; check $? "взятое из кэша — штамп успеха не ставится"
+chk "взятое из кэша — штамп успеха не ставится" [ ! -f "$T/state/fleet-sync.last" ]
 grep -qF 'relay.example.net 2001:db8::77' "$T/state/fleet-dns.cache"; check $? "IPv6 остался в кэше"
 
 echo "== новое имя не разрешилось и кэша нет → без него, штамп не ставится =="
 reset5; touch "$REC/dns.down"; printf '203.0.113.10\nnew.example.net\n' > "$REC/fixture.txt"
 bash "$T/na-fleet-sync"
 grep -qF '203.0.113.10' "$REC/nft.applied"; check $? "остальной флот применён"
-[ ! -f "$T/state/fleet-sync.last" ]; check $? "неполный список — штамп успеха не ставится"
+chk "неполный список — штамп успеха не ставится" [ ! -f "$T/state/fleet-sync.last" ]
 grep -qF 'new.example.net' "$REC/logger.out"; check $? "неразрешённое имя названо в логе"
 
 echo "== nft -f отказал → код 1 =="
 reset5; touch "$REC/nft.fail"; printf '203.0.113.10\n' > "$REC/fixture.txt"
 rc=0; bash "$T/na-fleet-sync" || rc=$?
-[ "$rc" = 1 ]; check $? "отказ применения виден systemd (код 1, а не 0)"
+chk "отказ применения виден systemd (код 1, а не 0)" [ "$rc" = 1 ]
+
+# ── Срок годности кэша DNS (22.12.2026) ────────────────────────────────────────
+# Адрес из кэша снова писался в кэш, и удалённая AAAA-запись жила в na_fleet (полный
+# accept) бессрочно. getent: семья — по виду адреса в $REC/dns.fixture.
+{   # printf, не heredoc: второй heredoc в тот же стаб сбивал shellcheck (SC2319 по всему файлу)
+    printf '#!/bin/sh\n[ -f "$REC/dns.down" ] && exit 2\n'
+    printf 'case "$1" in ahostsv4) v6=0 ;; ahostsv6) v6=1 ;; *) exit 2 ;; esac\n'
+    printf '%s\n' "awk -v h=\"\$2\" -v v6=\"\$v6\" '\$1==h && (v6 == (\$2 ~ /:/)) {print \$2\" STREAM \"h; f=1} END{exit f?0:2}' \"\$REC/dns.fixture\""
+} > "$T/bin/getent"
+chmod +x "$T/bin/getent"
+NOW=$(date +%s); H=3600; D=86400
+printf '203.0.113.10\nrelay.example.net\n' > "$REC/fixture.txt"
+printf 'relay.example.net 203.0.113.77\n' > "$REC/dns.fixture"   # A есть, AAAA удалена
+cache_ts() { awk -v a="$1" '$2==a {print $3}' "$T/state/fleet-dns.cache"; }
+fresh_ts() { local t; t="$(cache_ts "$1")"; [ -n "$t" ] && [ $((t - NOW)) -ge 0 ] && [ $((t - NOW)) -lt 60 ]; }
+
+echo "== старая строка кэша без времени — время «сейчас», адрес не выпал =="
+reset5; printf 'relay.example.net 2001:db8::77\n' > "$T/state/fleet-dns.cache"
+bash "$T/na-fleet-sync"
+chk "IPv6 из старого кэша взят" grep -qF '2001:db8::77' "$REC/nft.applied"
+chk "строка дописана временем первого чтения" fresh_ts 2001:db8::77
+chk "живой A — со временем разрешения" fresh_ts 203.0.113.77
+
+echo "== DNS живой, AAAA пуста, кэшу 7 ч — адрес выпал =="
+reset5; printf 'relay.example.net 203.0.113.77 %s\nrelay.example.net 2001:db8::77 %s\n' "$NOW" "$((NOW - 7 * H))" > "$T/state/fleet-dns.cache"
+bash "$T/na-fleet-sync"
+chk "удалённая AAAA не держится в na_fleet дольше FLEET_DNS_EMPTY_MAX_AGE" nocontain "$REC/nft.applied" '2001:db8::77'
+chk "живой A на месте" grep -qF '203.0.113.77' "$REC/nft.applied"
+chk "в логе — устаревший кэш и почему" grep -qF 'DNS живой, записи нет' "$REC/logger.out"
+chk "просроченная строка ушла из кэша" nocontain "$T/state/fleet-dns.cache" '2001:db8::77'
+
+echo "== DNS живой, AAAA пуста, кэшу 1 ч — адрес держится, время не продлевается =="
+reset5; printf 'relay.example.net 2001:db8::77 %s\n' "$((NOW - H))" > "$T/state/fleet-dns.cache"
+bash "$T/na-fleet-sync"
+chk "разовый отказ AAAA пережит" grep -qF '2001:db8::77' "$REC/nft.applied"
+chk "чтение из кэша время не продлило" [ "$(cache_ts 2001:db8::77)" = "$((NOW - H))" ]
+
+echo "== DNS не отвечает: кэшу 3 суток — держится, 8 суток — выпал =="
+reset5; touch "$REC/dns.down"
+printf 'relay.example.net 203.0.113.77 %s\nrelay.example.net 2001:db8::77 %s\n' "$((NOW - 3 * D))" "$((NOW - 3 * D))" > "$T/state/fleet-dns.cache"
+bash "$T/na-fleet-sync"
+chk "3 суток без DNS — обе семьи из кэша" grep -qF '203.0.113.77' "$REC/nft.applied" && grep -qF '2001:db8::77' "$REC/nft.applied"
+reset5; touch "$REC/dns.down"
+printf 'relay.example.net 203.0.113.77 %s\nrelay.example.net 2001:db8::77 %s\n' "$((NOW - 8 * D))" "$((NOW - 8 * D))" > "$T/state/fleet-dns.cache"
+bash "$T/na-fleet-sync"
+nocontain "$REC/nft.applied" '203.0.113.77' && nocontain "$REC/nft.applied" '2001:db8::77'; check $? "8 суток без DNS — имя выпало (FLEET_DNS_MAX_AGE)"
+chk "остальной флот применён" grep -qF '203.0.113.10' "$REC/nft.applied"
+chk "в логе — устаревший кэш при мёртвом DNS" grep -qF 'DNS не отвечает' "$REC/logger.out"
+chk "штамп успеха не ставится" [ ! -f "$T/state/fleet-sync.last" ]
 
 if [ "$fail" -ne 0 ]; then echo "FLEET-SYNC-UNIT: FAIL"; exit 1; fi
 echo "FLEET-SYNC-UNIT: OK (секреты не в argv, уходят через -H @file, URL в логе без userinfo, редиректы заблокированы, парсинг адресов и fail-safe работают)"

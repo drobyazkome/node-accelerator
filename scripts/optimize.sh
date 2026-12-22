@@ -506,10 +506,20 @@ port_in_list() {
 # protect.conf + порт node-агента. По строке на порт. UDP из `ss -ul` НЕ берём: там же
 # висят исходящие UDP-сокеты xray на случайных эфемерных портах (десятки на ноде флота) —
 # зарезервировать их значит засорить ip_local_reserved_ports и менять его каждый прогон.
+# TCP-LISTEN процессов ноды — в NA_PROC_PORTS; NA_PROC_SEEN=1 — ss ответил и процесс ноды в
+# нём есть. Без $(…), как na_reserved_ports: переменные — результат.
+NA_PROC_PORTS=""; NA_PROC_SEEN=0
+na_proc_listen_ports() {
+    local out
+    NA_PROC_PORTS=""; NA_PROC_SEEN=0
+    out="$(ss -Htlnp 2>/dev/null)" || return 0
+    NA_PROC_PORTS="$(awk '/users:\(\("(xray|rw-core|rw-node)"/ { la = $4; sub(/.*:/, "", la); if (la ~ /^[0-9]+$/) print la }' <<<"$out" || true)"
+    [[ -n "$NA_PROC_PORTS" ]] && NA_PROC_SEEN=1
+    return 0
+}
 na_node_listen_ports() {
     local u
-    ss -Htlnp 2>/dev/null \
-        | awk '/users:\(\("(xray|rw-core|rw-node)"/ { la = $4; sub(/.*:/, "", la); if (la ~ /^[0-9]+$/) print la }' || true
+    [[ -n "$NA_PROC_PORTS" ]] && printf '%s\n' "$NA_PROC_PORTS"
     u="$(sed -nE 's/^: "\$\{UDP_PORTS:?=([^}]*)\}".*/\1/p' "$CONF_DIR/protect.conf" 2>/dev/null | tail -1)"
     for u in ${u//,/ }; do [[ "$u" =~ ^[0-9]+$ ]] && echo "$u"; done
     detect_node_port 2>/dev/null | tr ',' '\n' || true
@@ -542,7 +552,16 @@ na_reserved_ports() {
         for r in $(_resv_minus "$t" "$prev"); do list+="${list:+,}$r"; done
     done
     NA_RESV_OURS=""
-    for p in $(na_node_listen_ports | sort -un); do
+    na_proc_listen_ports
+    # ss отказал или процесса ноды не видно (xray перезапускается) — это не «портов нет»:
+    # прежний свой резерв остаётся целиком, иначе ре-ран отдавал бы порты ноды эфемерным
+    # исходящим как раз тогда, когда xray их ещё не забиндил (22.12.2026)
+    local keep=""
+    if [[ "$NA_PROC_SEEN" != 1 && -n "$prev" ]]; then
+        keep="$(tr ',' '\n' <<<"$prev" | grep -E '^[0-9]+$' || true)"
+        warn "ip_local_reserved_ports: процессов ноды не вижу (ss отказал или xray не запущен) — прежний резерв ($prev) оставляю"
+    fi
+    for p in $( { na_node_listen_ports; [[ -z "$keep" ]] || printf '%s\n' "$keep"; } | sort -un); do
         [[ "$p" =~ ^[0-9]+$ ]] || continue
         (( p >= NA_EPH_LO && p <= NA_EPH_HI )) || continue
         port_in_list "$p" "$list" && continue

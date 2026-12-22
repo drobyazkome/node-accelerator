@@ -30,6 +30,14 @@
 #      ip до конца — ранний выход awk давал SIGPIPE, и protect падал с кодом 141.
 #  13. na-fw-panic (16.12.2026): none в TCP_PORTS/UDP_PORTS — «портов нет», а не порт;
 #      раньше nft отвергал `udp dport none` и аварийный режим не включался.
+#  14. рост фида (21.12.2026); 22.12 — ответ без записей не заменяет кэш.
+#   7. na-fw allow (22.12.2026): del находит записи с /32 и /128, v6 /32 — сеть.
+#  15. страховка (22.12.2026): сработала посреди прогона — код ≠ 0; перевзвод вокруг
+#      долгих шагов и полный SAFETY_DELAY перед подтверждением.
+#  16. na-scanner-restore.service: After без Wants — ребут не поднимает отвергнутые правила.
+#  17. пиры панели переживают повторный прогон (auto сохраняется словом auto).
+#  18. NODE_PORT в TCP_PORTS при whitelist-only — отказ до применения.
+#  19. na-scanner-update: v6 custom-файла — в свой набор, пустой v6 очищает набор.
 #
 # Не требует root/сети/nft/systemd. Запуск: bash tests/protect-unit.sh
 # Проверить на старой версии:  NA_PROTECT_SH=<путь> bash tests/protect-unit.sh  (упадёт)
@@ -454,6 +462,15 @@ else
     check "фид недоступен — прошлый ответ, как раньше" "rc=0 40 40" "$(fget | paste -sd' ' -)"
     rm -f "$F/cache"
     check "нет ни ответа, ни кэша — код 1" "rc=1" "$(fget | head -1)"
+    # 22.12.2026: HTTP 200 со страницей вместо списка заменял кэш, и порог роста в
+    # следующий раз сравнивал с нулём
+    check "ответ без записей при кэше — прошлый ответ, кэш прежний" "rc=0 40 40" "$(fcase "$(fnets 40 '')" '<html>')"
+    check "…в журнале — что ответ пустой" 1 "$(grep -c 'ответил без записей — взят прошлый ответ' "$F/log")"
+    fnets 61 '' > "$F/resp"
+    check "…и следующий рост судится по прежнему кэшу" "rc=0 40 40" "$(fget | paste -sd' ' -)"
+    rm -f "$F/cache"; printf '<html>\n' > "$F/resp"
+    check "ответ без записей и кэша нет — код 1, кэш не создан" "rc=1 0" \
+          "$(fget | head -1) $(find "$F" -name cache | wc -l | tr -d ' ')"
 fi
 
 # ─── 7. PORTSCAN_SKIP_PORTS: анти-скан не считает клиентские порты ───────────
@@ -887,6 +904,23 @@ SCN
     fw unban 192.0.2.66 >/dev/null
     check "unban: autoban и suspect" 2 "$(grep -cE 'delete element inet na_filter (autoban|suspect)_v4 \{ 192.0.2.66 \}' "$F/nft.log")"
     check "unban: решения CrowdSec" 1 "$(grep -c 'decisions delete --ip 192.0.2.66' "$F/cscli.log")"
+    # 22.12.2026: del 1.2.3.4 не находил в protect.conf запись 1.2.3.4/32 (и v6 в другой
+    # записи с /128) — из файла адрес уходил, в конфиге оставался, ре-ран возвращал доступ
+    rm -f "$F/etc/na-crowdsec-scope.nft"
+    printf ': "${FW_MODE:=strict}"\n: "${WHITELIST:=198.51.100.20/32,2001:DB8:0::20/128,203.0.113.7}"\n' > "$F/etc/protect.conf"
+    cat > "$F/etc/na_filter.nft" <<'NF'
+table inet na_filter {
+    set whitelist_v4 { type ipv4_addr; flags interval; auto-merge; elements = { 198.51.100.20, 203.0.113.7 } }
+    set whitelist_v6 { type ipv6_addr; flags interval; auto-merge; elements = { 2001:db8::20 } }
+}
+NF
+    rc=0; fw allow del 198.51.100.20 2001:db8::20 >/dev/null || rc=$?
+    check "allow del: /32 и /128 в conf — rc=0" 0 "$rc"
+    check "…эквивалентные записи ушли из conf" 1 "$(grep -c 'WHITELIST:=203.0.113.7}' "$F/etc/protect.conf")"
+    check "…и из файла" 0 "$(grep -cE '198\.51\.100\.20|2001:db8::20' "$F/etc/na_filter.nft")"
+    fw allow add 203.0.113.7/32 2001:db8::/32 >/dev/null
+    check "allow add: 203.0.113.7/32 при 203.0.113.7 в conf — без дубля" 1 "$(grep -c 'WHITELIST:=203.0.113.7,2001:db8::/32}' "$F/etc/protect.conf")"
+    check "allow add: v6 /32 — сеть, а не адрес" 1 "$(grep -c 'elements = { 2001:db8::/32 }' "$F/etc/na_filter.nft")"
 fi
 
 # ─── 8. v4.2: активные баны переживают ре-ран ────────────────────────────────
@@ -918,6 +952,181 @@ snapshot_bans; restore_bans" 2>&1)"
     check "бан, которому осталось < 1с, не возвращается" 0 "$(grep -c '198.51.100.22' "$B/restored.nft" 2>/dev/null || true)"
     check "suspect возвращён" 1 "$(grep -c 'add element inet na_filter suspect_v4 { 192.0.2.5 timeout 12m3s }' "$B/restored.nft" 2>/dev/null || true)"
     check "временный файл убран" 0 "$(ls "$B/state"/.bans.* 2>/dev/null | wc -l | tr -d ' ')"
+fi
+
+# ─── 15–18. Прогон apply в песочнице, как в разделе 5, со стабами раздела ────
+# mk_apply <каталог>: копия protect.sh с путями в песочнице. Стабы: systemd-run пишет
+# аргументы в systemd-run.log; systemctl на `enable na-firewall.service` изображает
+# сработавшую страховку — SIM=fired кладёт safety-fired.last, SIM=notable убирает таблицу
+# (nft -t list table отвечает «нет»); ss на `state established` отдаёт пира из $A/peer.
+mk_apply() {
+    local A="$1" c
+    rm -rf "$A"; mkdir -p "$A/bin" "$A/sys" "$A/sbin" "$A/modload" "$A/conf" "$A/state" "$A/backup" "$A/crowdsec"
+    cp -R "$REPO_ROOT/scripts" "$A/scripts"
+    sed -e "s#/etc/systemd/system/#$A/sys/#g" -e "s#/usr/local/sbin/#$A/sbin/#g" \
+        -e "s#/etc/modules-load.d/#$A/modload/#g" -e "s#/etc/crowdsec#$A/crowdsec#g" \
+        "$PROTECT" > "$A/scripts/protect.sh"
+    for c in modprobe sysctl conntrack cscli sleep ip; do printf '#!/bin/sh\nexit 0\n' > "$A/bin/$c"; done
+    for c in curl docker dpkg apt-get; do printf '#!/bin/sh\nexit 1\n' > "$A/bin/$c"; done
+    printf '#!/bin/sh\necho "$*" >> "%s/systemd-run.log"\nexit 0\n' "$A" > "$A/bin/systemd-run"
+    cat > "$A/bin/systemctl" <<SC
+#!/bin/sh
+if [ "\$*" = "enable na-firewall.service" ]; then
+    case "\${SIM:-}" in fired) touch "$A/state/safety-fired.last";; notable) touch "$A/no-table";; esac
+fi
+exit 0
+SC
+    cat > "$A/bin/nft" <<NFTS
+#!/bin/sh
+[ "\$*" = "-t list table inet na_filter" ] && [ -f "$A/no-table" ] && exit 1
+exit 0
+NFTS
+    cat > "$A/bin/ss" <<SSS
+#!/bin/sh
+case "\$*" in *established*) [ -f "$A/peer" ] && printf '0 0 203.0.113.1:2222 %s:40000\n' "\$(cat "$A/peer")";; esac
+exit 0
+SSS
+    chmod +x "$A/bin"/*
+    cat >> "$A/scripts/lib/common.sh" <<STUB
+require_root(){ :; }
+detect_os(){ OS_ID=debian; OS_VER=12; OS_CODENAME=bookworm; }
+default_iface(){ echo eth0; }
+detect_ssh_port(){ echo 22; }
+ssh_client_ip(){ echo "203.0.113.9"; }
+apt_install(){ :; }
+backup_dir(){ echo "$A/backup"; }
+CONF_DIR="$A/conf"
+STATE_DIR="$A/state"
+STUB
+}
+run_apply() {   # run_apply <каталог> [VAR=знач…] — код в $rc, вывод в <каталог>/apply.log
+    local A="$1"; shift
+    set +e
+    env PATH="$A/bin:$PATH" NA_FWA_LOCK="$A/state/fleet-fw-apply.lock" ENABLE_CROWDSEC=0 \
+        REMNAWAVE_NONINTERACTIVE=1 DRY_RUN=0 "$@" "$WBASH" "$A/scripts/protect.sh" >"$A/apply.log" 2>&1
+    rc=$?
+    set -e
+}
+
+# ─── 15. Страховка за долгими шагами после применения (22.12.2026) ───────────
+# Таймер взводился один раз перед nft -f, а дальше шли зависимости и загрузки фидов:
+# страховка сносила таблицу посреди удачного прогона, неинтерактивный прогон печатал
+# «Готово» с кодом 0.
+echo "== 15. страховка: сработала посреди прогона — отказ; перевзвод перед подтверждением =="
+A="$T/safety"
+mk_apply "$A"; run_apply "$A" WHITELIST=198.51.100.4 SIM=fired
+check "safety-fired.last после применения — код ≠ 0" 1 "$(( rc != 0 ))"
+check "…об этом сказано" 1 "$(grep -c 'Сейфти УЖЕ сработал' "$A/apply.log")"
+check "…и «Готово» не напечатано" 0 "$(grep -c 'Готово' "$A/apply.log")"
+mk_apply "$A"; run_apply "$A" WHITELIST=198.51.100.4 SIM=notable
+check "таблицы na_filter к концу нет — код ≠ 0" 1 "$(( rc != 0 ))"
+mk_apply "$A"; run_apply "$A" WHITELIST=198.51.100.4 ENABLE_SCANNERS=1
+check "страховка не сработала — код 0" 0 "$rc"
+SR="$(grep -oE -- '--on-active=[0-9]+s' "$A/systemd-run.log" 2>/dev/null | grep -oE '[0-9]+' | paste -sd' ' -)"
+check "таймер взводится больше одного раза" 1 "$(( $(wc -w <<<"$SR") > 1 ))"
+check "перед долгим шагом — дольше SAFETY_DELAY" 1 "$(( $(tr ' ' '\n' <<<"${SR:-0}" | sort -n | tail -1) > 300 ))"
+check "последний взвод — ровно SAFETY_DELAY, перед подтверждением" 300 "${SR##* }"
+# стаб systemctl отвечает «активен» — каждый перевзвод идёт через запасной таймер
+check "перевзвод без окна: na-fw-safety-hold перед каждым na-fw-safety" \
+      "$(grep -c -- '--unit=na-fw-safety ' "$A/systemd-run.log")" "$(grep -c -- '--unit=na-fw-safety-hold ' "$A/systemd-run.log")"
+check "…и последний — основной na-fw-safety" 1 "$(tail -1 "$A/systemd-run.log" | grep -c -- '--unit=na-fw-safety ')"
+
+# ─── 16. na-scanner-restore не тянет na-firewall (22.12.2026) ────────────────
+# Страховка выключает na-firewall, а Wants= поднимал его при ребуте — отвергнутые правила
+# возвращались и закрывали вход.
+echo "== 16. na-scanner-restore.service: After без Wants, без таблицы не падает =="
+RU="$A/sys/na-scanner-restore.service"
+if [[ ! -f "$RU" ]]; then
+    checkf "na-scanner-restore.service не сгенерирован ($RU)"
+else
+    check "нет Wants/Requires/BindsTo на na-firewall" 0 "$(grep -cE '^(Wants|Requires|BindsTo|Requisite)=.*na-firewall' "$RU")"
+    check "порядок за na-firewall сохранён" 1 "$(grep -c '^After=na-firewall.service' "$RU")"
+    check "при загрузке включается сам (multi-user)" 1 "$(grep -c '^WantedBy=multi-user.target$' "$RU")"
+    check "каждый ExecStart с «-»: без таблицы юнит не падает" 0 "$(grep '^ExecStart=' "$RU" | grep -vc '^ExecStart=-' || true)"
+fi
+check "других юнитов, тянущих na-firewall, protect не пишет" 0 \
+      "$(grep -cE '^(Wants|Requires|BindsTo|Requisite)=.*na-firewall' "$PROTECT" || true)"
+
+# ─── 17. Пиры панели переживают повторный прогон (22.12.2026) ────────────────
+# Первый прогон сохранял выведенное из auto значение 1, второй читал его как явный выбор,
+# и na_nodeport_wl_v4 пустел при сохранённом NODE_PORT_PEERS.
+echo "== 17. NODE_PORT_WHITELIST_ONLY=auto: пиры панели на повторном прогоне =="
+A="$T/npwl"
+npwl_set() { grep -oE 'set na_nodeport_wl_v4 \{[^}]*\}' "$A/conf/na_filter.nft" 2>/dev/null | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | paste -sd, -; }
+legacy_conf() {   # legacy_conf <NODE_PORT_AUTOWL> — protect.conf с узлов до rw7
+    printf ': "${WHITELIST:=198.51.100.4}"\n: "${NODE_PORT:=2222}"\n: "${NODE_PORT_WHITELIST_ONLY:=1}"\n: "${NODE_PORT_AUTOWL:=%s}"\n: "${NODE_PORT_PEERS:=198.51.100.50}"\n' "$1" > "$A/conf/protect.conf"
+}
+mk_apply "$A"; echo 198.51.100.60 > "$A/peer"
+run_apply "$A" WHITELIST=198.51.100.4 NODE_PORT=2222
+check "первый прогон: живой пир в наборе" "198.51.100.60" "$(npwl_set)"
+check "…выведенный whitelist-only сохранён словом auto" 1 "$(grep -c 'NODE_PORT_WHITELIST_ONLY:=auto}' "$A/conf/protect.conf")"
+rm -f "$A/peer"; run_apply "$A"
+check "второй прогон без ENV, пир молчит — сохранённый пир в наборе" "198.51.100.60" "$(npwl_set)"
+mk_apply "$A"; legacy_conf auto; run_apply "$A"
+check "старый protect.conf (1 + AUTOWL=auto + PEERS) — допуск сохранён" "198.51.100.50" "$(npwl_set)"
+check "…и пир остаётся в protect.conf" 1 "$(grep -c 'NODE_PORT_PEERS:=198.51.100.50}' "$A/conf/protect.conf")"
+mk_apply "$A"; legacy_conf 1; run_apply "$A"
+check "старый protect.conf с AUTOWL=1 — допуск сохранён" "198.51.100.50" "$(npwl_set)"
+mk_apply "$A"; legacy_conf 0; run_apply "$A"
+check "NODE_PORT_AUTOWL=0 — пиров в наборе нет" "" "$(npwl_set)"
+mk_apply "$A"; echo 198.51.100.60 > "$A/peer"
+run_apply "$A" WHITELIST=198.51.100.4 NODE_PORT=2222 NODE_PORT_WHITELIST_ONLY=1
+check "явный 1: свежий пир по-прежнему не берётся" "" "$(npwl_set)"
+check "…и явный 1 сохраняется как 1" 1 "$(grep -c 'NODE_PORT_WHITELIST_ONLY:=1}' "$A/conf/protect.conf")"
+
+# ─── 18. NODE_PORT в TCP_PORTS при whitelist-only — отказ (22.12.2026) ────────
+# Общий accept TCP_RULES стоит раньше node-port drop: whitelist-only на таком порту не
+# действовал, порт был открыт миру.
+echo "== 18. NODE_PORT в TCP_PORTS при whitelist-only — отказ до применения =="
+A="$T/npovl"
+mk_apply "$A"; run_apply "$A" WHITELIST=198.51.100.4 NODE_PORT=2222 TCP_PORTS=443,2222
+check "пересечение — код ≠ 0" 1 "$(( rc != 0 ))"
+check "…причина названа" 1 "$(grep -c 'NODE_PORT 2222 входит в TCP_PORTS' "$A/apply.log")"
+check "…правила не применены (файла нет, страховка не взводилась)" "0 0" \
+      "$(find "$A/conf" -name na_filter.nft | wc -l | tr -d ' ') $(cat "$A/systemd-run.log" 2>/dev/null | wc -l | tr -d ' ')"
+mk_apply "$A"; run_apply "$A" WHITELIST=198.51.100.4 NODE_PORT=2222 TCP_PORTS=443,2222 NODE_PORT_WHITELIST_ONLY=0
+check "мягкий лимит (whitelist-only=0) с тем же пересечением — как раньше, код 0" 0 "$rc"
+mk_apply "$A"; run_apply "$A" WHITELIST=198.51.100.4 NODE_PORT=2222 TCP_PORTS=443,22220
+check "22220 — не 2222: совпадение по порту целиком" 0 "$rc"
+
+# ─── 19. na-scanner-update, NA_SET=tspu: IPv6 custom-файла (22.12.2026) ──────
+# IPv6-строки custom-tspu.txt шли в v4.raw и ломали арифметику ip2int, tspu_v6 не
+# наполнялся, при N6=0 старый набор не очищался.
+echo "== 19. na-scanner-update: v6 из custom-файла — в свой набор, пустой v6 очищает =="
+awk "/cat > \/usr\/local\/sbin\/na-scanner-update <<'SCUP'/{f=1;next} f&&/^SCUP\$/{exit} f" "$PROTECT" > "$T/scup.raw"
+if [[ ! -s "$T/scup.raw" ]]; then
+    checkf "нет генератора na-scanner-update в $PROTECT"
+else
+    S="$T/scup"; mkdir -p "$S/bin" "$S/etc" "$S/state"
+    sed -e "s#/etc/node-accelerator#$S/etc#g" -e "s#/var/lib/node-accelerator#$S/state#g" "$T/scup.raw" > "$S/na-scanner-update"
+    printf '#!/bin/sh\ncase "$1" in -f) cp "$2" "%s/applied.nft";; esac\nexit 0\n' "$S" > "$S/bin/nft"
+    printf '#!/bin/sh\necho "$*" >> "%s/log"\n' "$S" > "$S/bin/logger"
+    cat > "$S/bin/ip" <<'IPS'
+#!/bin/sh
+case "$*" in
+    "-4 -o addr show scope global") echo '2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0' ;;
+    "-4 route show default") echo 'default via 192.0.2.1 dev eth0' ;;
+esac
+IPS
+    # curl: фид — из $S/feed, RIPEstat и прочее — отказ
+    printf '#!/bin/sh\nfor a; do case "$a" in -o) n=1;; *) [ -n "$n" ] && { o="$a"; n=; };; esac; done\ncase "$*" in *gcp-drop*) [ -f "%s/feed" ] && cat "%s/feed" > "$o" && exit 0;; esac\nexit 22\n' "$S" "$S" > "$S/bin/curl"
+    chmod +x "$S/bin"/*
+    scup() { rm -f "$S/applied.nft" "$S/log"; env PATH="$S/bin:$PATH" "$@" "$WBASH" "$S/na-scanner-update" > "$S/out" 2>&1; echo "rc=$?"; }
+    printf '# ТСПУ\n198.51.100.0/24\n2001:db8:100::/48\n203.0.113.5  # хост\n2001:db8:200::1\n2001:db8::/16\n' > "$S/etc/custom-tspu.txt"
+    check "tspu: прогон прошёл" "rc=0" "$(scup NA_SET=tspu)"
+    check "…без ошибок выражений" 0 "$(grep -ciE 'syntax error|invalid|unbound' "$S/out" || true)"
+    check "…v4 — только v4" 1 "$(grep -c '^add element inet na_filter tspu_v4 { 198.51.100.0/24,203.0.113.5/32 }$' "$S/applied.nft" 2>/dev/null || true)"
+    check "…v6 — в tspu_v6, хост как /128" 1 "$(grep -c '^add element inet na_filter tspu_v6 { 2001:db8:100::/48,2001:db8:200::1/128 }$' "$S/applied.nft" 2>/dev/null || true)"
+    check "…v6 короче /32 не взят" 0 "$(grep -c '2001:db8::/16' "$S/applied.nft" 2>/dev/null || true)"
+    printf '198.51.100.0/24\n' > "$S/etc/custom-tspu.txt"
+    check "tspu: v6 из файла убрали — прогон прошёл" "rc=0" "$(scup NA_SET=tspu)"
+    check "…tspu_v6 очищен" 1 "$(grep -c '^flush set inet na_filter tspu_v6$' "$S/applied.nft" 2>/dev/null || true)"
+    check "…и не наполнен" 0 "$(grep -c 'add element inet na_filter tspu_v6' "$S/applied.nft" 2>/dev/null || true)"
+    # сканеры: ASN не разрешился, кэша нет, custom-файла нет — v6-источник не ответил
+    printf 'AS64500\n' > "$S/etc/scanner-asns.txt"; printf '198.18.0.0/24\n' > "$S/feed"
+    check "сканеры: v6-источник не ответил — прогон прошёл" "rc=0" "$(scup SCANNER_ASN_SOURCE=ripestat)"
+    check "…scanner_v4 из фида" 1 "$(grep -c '^add element inet na_filter scanner_v4 { 198.18.0.0/24 }$' "$S/applied.nft" 2>/dev/null || true)"
+    check "…scanner_v6 не тронут" 0 "$(grep -c 'scanner_v6' "$S/applied.nft" 2>/dev/null || true)"
 fi
 
 echo

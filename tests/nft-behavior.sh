@@ -14,17 +14,21 @@
 #      а на полном наборе — общий потолок, а не открытая дверь для перебора;
 #   7. опубликованный (DNAT) порт: забаненный адрес режется в forward, whitelist проходит;
 #   8. SYNPROXY: рукопожатие на защищённом порту завершается (v4.2: synproxy до invalid-drop
-#      + nf_conntrack_tcp_loose=0); SYN-rate, бан и whitelist решаются ДО synproxy.
+#      + nf_conntrack_tcp_loose=0); SYN-rate, бан и whitelist решаются ДО synproxy;
+#   9. автобан не отрезает клиентские порты (AUTOBAN_SKIP_CLIENT_PORTS): адрес, попавший в бан
+#      по одним голым SYN, проходит на TCP 80/443 и UDP 443 с Hysteria2, а на 22, node-agent и
+#      ping — нет; лимиты 443, наборы сканеров и ТСПУ на забаненного действуют как на всех.
 # Размер набора и пол timeout ужаты ручками NA_RATE_SET_SIZE/NA_RATE_TO_*, чтобы проверить
 # переполнение и истечение за секунды.
 #
-# Нужны: Linux, root, nft, ip, python3. CI: job nft-behavior. Запуск: sudo bash tests/nft-behavior.sh
+# Нужны: Linux, root, nft, ip, ping, python3. CI: job nft-behavior. Запуск: sudo bash tests/nft-behavior.sh
+# Проверить на старой версии:  sudo NA_PROTECT_SH=<путь> bash tests/nft-behavior.sh  (упадёт)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [[ "$(uname -s)" == Linux ]] || { echo "SKIP: нужен Linux (netns + nftables)"; exit 0; }
 [[ ${EUID:-$(id -u)} -eq 0 ]] || { echo "[x] нужен root (sudo bash $0)"; exit 1; }
-for c in nft ip python3; do command -v "$c" >/dev/null || { echo "[x] нет $c"; exit 1; }; done
+for c in nft ip ping python3; do command -v "$c" >/dev/null || { echo "[x] нет $c"; exit 1; }; done
 
 T="$(mktemp -d)"
 SRV=na-t-srv; CLI=na-t-cli
@@ -40,12 +44,15 @@ trap cleanup EXIT
 
 # ── Генерация ruleset тем же protect.sh (DRY_RUN: генерация + nft -c на этом ядре) ──
 cp -R "$REPO_ROOT/scripts" "$T/scripts"
+if [[ -n "${NA_PROTECT_SH:-}" ]]; then cp "$NA_PROTECT_SH" "$T/scripts/protect.sh"; fi
 cat >> "$T/scripts/lib/common.sh" <<'STUB'
 apt_install(){ :; }
 default_iface(){ echo na-wan0; }
 detect_ssh_port(){ echo 22; }
 ssh_client_ip(){ :; }
 STUB
+# protect.conf машины стенда в генерацию не подмешиваем
+printf 'CONF_DIR="%s/conf"\n' "$T" >> "$T/scripts/lib/common.sh"
 SIZE=4; RATE=2; BURST=3
 OUT="$(TERM=dumb NA_NO_LOCK=1 DRY_RUN=1 REMNAWAVE_NONINTERACTIVE=1 ENABLE_CROWDSEC=0 \
        TCP_PORTS=8443 UDP_PORTS=8443 NODE_PORT=2222 NODE_PORT_WHITELIST_ONLY=0 \
@@ -62,6 +69,19 @@ OUT="$(TERM=dumb NA_NO_LOCK=1 DRY_RUN=1 REMNAWAVE_NONINTERACTIVE=1 ENABLE_CROWDS
        bash "$T/scripts/protect.sh" 2>&1)" || { echo "$OUT" | tail -20; echo "[x] генерация SYNPROXY-варианта не прошла"; exit 1; }
 F="$(sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' <<<"$OUT" | sed -nE 's/.*Генерация nftables → (\/tmp\/na_filter\.[A-Za-z0-9]+\.nft).*/\1/p' | tail -1)"
 cp "$F" "$T/ruleset-sp.nft"; rm -f "$F"
+# варианты для раздела 9 — порты прямого узла: с Hysteria2, без неё, с выключенной ручкой и с
+# малым CONN_LIMIT (SYN-rate в нём не мешает). Поля: имя UDP_BULK_PORTS ручка CONN_LIMIT rate burst
+for v in "ab 443 1 2048 $RATE $BURST" "ab-nohy2 none 1 2048 $RATE $BURST" \
+         "ab-off 443 0 2048 $RATE $BURST" "ab-cc 443 1 2 100 200"; do
+    read -r n bulk skip conn rate burst <<<"$v"
+    OUT="$(TERM=dumb NA_NO_LOCK=1 DRY_RUN=1 REMNAWAVE_NONINTERACTIVE=1 ENABLE_CROWDSEC=0 \
+           TCP_PORTS=80,443 UDP_PORTS=443 UDP_BULK_PORTS="$bulk" AUTOBAN_SKIP_CLIENT_PORTS="$skip" \
+           NODE_PORT=2222 NODE_PORT_WHITELIST_ONLY=0 ENABLE_SCANNERS=1 PORTSCAN_SKIP_PORTS=443,2222 \
+           CONN_LIMIT="$conn" SYN_RATE="$rate" SYN_BURST="$burst" SSH_RATE=30 SSH_BURST=20 \
+           bash "$T/scripts/protect.sh" 2>&1)" || { echo "$OUT" | tail -20; echo "[x] генерация варианта $n не прошла"; exit 1; }
+    F="$(sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' <<<"$OUT" | sed -nE 's/.*Генерация nftables → (\/tmp\/na_filter\.[A-Za-z0-9]+\.nft).*/\1/p' | tail -1)"
+    cp "$F" "$T/ruleset-$n.nft"; rm -f "$F"
+done
 # timeout набора = max(пол, 2× восстановление корзины): 3/2 с → 2 с × 2 = 4 с
 SET_TO=4
 
@@ -104,8 +124,14 @@ def serve(fam, addr, port):
     s.bind((addr, port)); s.listen(512)
     while True:
         c, _ = s.accept(); c.close()
-for fam, addr, port in ((socket.AF_INET, "10.77.0.1", 8443), (socket.AF_INET6, "fd77::1", 8443), (socket.AF_INET, "10.77.0.1", 22)):
-    threading.Thread(target=serve, args=(fam, addr, port), daemon=True).start()
+def echo(fam, addr, port):
+    s = socket.socket(fam, socket.SOCK_DGRAM); s.bind((addr, port))
+    while True:
+        d, peer = s.recvfrom(2048); s.sendto(d, peer)
+V4, V6 = (socket.AF_INET, "10.77.0.1"), (socket.AF_INET6, "fd77::1")
+for f, where, port in ((serve, V4, 8443), (serve, V6, 8443), (serve, V4, 22), (serve, V6, 22), (serve, V4, 80),
+                       (serve, V4, 443), (serve, V6, 443), (serve, V4, 2222), (echo, V4, 443), (echo, V6, 443)):
+    threading.Thread(target=f, args=(*where, port), daemon=True).start()
 threading.Event().wait()
 PY
 LPID=$!
@@ -234,7 +260,132 @@ else
     echo "  skip (нет nft_synproxy в ядре раннера)"
 fi
 
+echo "== 9. автобан не отрезает клиентские порты (AUTOBAN_SKIP_CLIENT_PORTS) =="
+ip netns exec "$SRV" sysctl -q -w net.netfilter.nf_conntrack_tcp_loose=1
+# забаненному режется и ответ на поиск соседа (ICMPv6), а на стенде он в одной сети с узлом —
+# у настоящего узла между ними шлюз. Поэтому запись соседа постоянная.
+ip -n "$SRV" -6 neigh replace fd77::12 lladdr "$(ip netns exec "$CLI" cat /sys/class/net/na-t1/address)" dev na-t0 nud permanent
+load() { if ! ip netns exec "$SRV" nft -f "$T/ruleset-$1.nft"; then fail_ "ruleset-$1 не загрузился"; exit 1; fi; }
+ban()  { ip netns exec "$SRV" nft add element inet na_filter "autoban_v$1" "{ $2 timeout 5m }"; }
+tcp() {   # tcp <src> <порт…> → «1 0 …»: соединился ли с каждым портом
+    local src="$1" dst=10.77.0.1 p out=""; shift
+    [[ "$src" == *:* ]] && dst=fd77::1
+    for p in "$@"; do out+="${out:+ }$(connects "$src" "$dst" "$p" 1)"; done
+    echo "$out"
+}
+udp() {   # udp <src> → 1, если UDP 443 ответил эхом
+    ip netns exec "$CLI" python3 - "$1" <<'PY'
+import socket, sys
+src = sys.argv[1]; v6 = ":" in src
+s = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(0.7)
+s.bind((src, 0)); s.sendto(b"x" * 64, ("fd77::1" if v6 else "10.77.0.1", 443))
+try:
+    print(int(s.recv(2048) == b"x" * 64))
+except OSError:
+    print(0)
+PY
+}
+echo1() { if ip netns exec "$CLI" ping -n -q -c1 -W1 -I "$1" 10.77.0.1 >/dev/null 2>&1; then echo 1; else echo 0; fi; }
+hold() {   # hold <src> <n> → сколько из n одновременно удерживаемых соединений на 443 открылось
+    ip netns exec "$CLI" python3 - "$@" <<'PY'
+import socket, sys
+keep, ok = [], 0
+for _ in range(int(sys.argv[2])):
+    s = socket.socket(); s.settimeout(0.7); keep.append(s)
+    try:
+        s.bind((sys.argv[1], 0)); s.connect(("10.77.0.1", 443)); ok += 1
+    except OSError:
+        pass
+print(ok)
+PY
+}
+odd() {   # odd dstopts <src> → 1, если SYN на 22 с заголовком расширения IPv6 дал соединение; odd gre <src>
+    ip netns exec "$CLI" python3 - "$@" <<'PY'
+import socket, sys
+kind, src = sys.argv[1:3]
+if kind == "gre":      # протокол без портов: 8 байт GRE
+    s = socket.socket(socket.AF_INET, socket.SOCK_RAW, 47); s.bind((src, 0))
+    s.sendto(b"\x00\x00\x08\x00" + b"\x00" * 4, ("10.77.0.1", 0)); sys.exit()
+s = socket.socket(socket.AF_INET6); s.settimeout(0.7)
+s.setsockopt(socket.IPPROTO_IPV6, 59, b"\x00\x00\x01\x04\x00\x00\x00\x00")   # IPV6_DSTOPTS, PadN
+try:
+    s.bind((src, 0)); s.connect(("fd77::1", 22)); print(1)
+except OSError:
+    print(0)
+PY
+}
+grew() { [[ "$(cnt "$2")" -gt "$3" ]] && ok_ "$1 ($2: $3 → $(cnt "$2"))" || fail_ "$1: $2 не вырос ($3)"; }
+forge() {   # forge <src> <n>: n голых SYN на закрытые порты сырым сокетом — рукопожатия нет
+    ip netns exec "$CLI" python3 - "$@" <<'PY'
+import socket, struct, sys, time
+src, n, dst = sys.argv[1], int(sys.argv[2]), "10.77.0.1"
+def csum(b):
+    t = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    while t >> 16:
+        t = (t & 0xffff) + (t >> 16)
+    return ~t & 0xffff
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+a, b = socket.inet_aton(src), socket.inet_aton(dst)
+for i in range(n):
+    seg = struct.pack("!HHIIBBHHH", 40000 + i, 10000 + i, 1, 0, 0x50, 0x02, 64240, 0, 0)
+    c = csum(a + b + struct.pack("!BBH", 0, 6, len(seg)) + seg)
+    seg = seg[:16] + struct.pack("!H", c) + seg[18:]
+    s.sendto(struct.pack("!BBHHHBBH4s4s", 0x45, 0, 40, i, 0, 64, 6, 0, a, b) + seg, (dst, 0))
+    time.sleep(0.002)
+PY
+}
+
+load ab
+check "до бана: TCP 80, 443, 22, 2222 открыты" "1 1 1 1" "$(tcp 10.77.0.12 80 443 22 2222)"
+check "до бана: UDP 443 и ping отвечают" "1 1" "$(udp 10.77.0.12) $(echo1 10.77.0.12)"
+in_set autoban_v4 10.77.0.12 && fail_ "адрес в бане ещё до SYN" || ok_ "адреса в autoban_v4 нет"
+forge 10.77.0.12 80
+in_set autoban_v4 10.77.0.12 && ok_ "80 голых SYN без рукопожатия — адрес в autoban_v4" || fail_ "голые SYN не дали бана"
+c0="$(cnt c_autoban)"
+check "забаненный: TCP 80 и 443 — accept" "1 1" "$(tcp 10.77.0.12 80 443)"
+check "забаненный: UDP 443 (Hysteria2) — accept" 1 "$(udp 10.77.0.12)"
+check "…и c_autoban на этих портах не растёт" "$c0" "$(cnt c_autoban)"
+check "забаненный: 22 и 2222 — drop" "0 0" "$(tcp 10.77.0.12 22 2222)"
+[[ "$(cnt c_autoban)" -gt "$c0" ]] && ok_ "…их считает c_autoban ($c0 → $(cnt c_autoban))" || fail_ "c_autoban не вырос на 22 и 2222"
+check "забаненный: ping — drop" 0 "$(echo1 10.77.0.12)"
+check "незабаненный сосед: 443 и 22 — accept" "1 1" "$(tcp 10.77.0.11 443 22)"
+ban 6 fd77::12
+check "v6, забаненный: TCP 443 — accept, 22 — drop" "1 0" "$(tcp fd77::12 443 22)"
+check "v6, забаненный: UDP 443 — accept" 1 "$(udp fd77::12)"
+# пакеты, у которых порт прочитать сложнее или нечего: бан обязан действовать и на них
+c0="$(cnt c_autoban)"
+check "забаненный: ping из фрагментов — drop" 0 "$(ip netns exec "$CLI" ping -n -q -c1 -W1 -s 4000 -I 10.77.0.12 10.77.0.1 >/dev/null 2>&1 && echo 1 || echo 0)"
+grew "…его считает бан" c_autoban "$c0"
+c0="$(cnt c_autoban)"; odd gre 10.77.0.12; sleep 0.2
+grew "забаненный: протокол без портов (GRE) — drop баном" c_autoban "$c0"
+check "v6 с заголовком расширения на 22: незабаненный — accept" 1 "$(odd dstopts fd77::11)"
+c0="$(cnt c_autoban)"
+check "…забаненный — drop" 0 "$(odd dstopts fd77::12)"
+grew "…его считает бан" c_autoban "$c0"
+ban 4 10.77.0.13; c0="$(cnt c_synflood)"; okr="$(connects 10.77.0.13 10.77.0.1 443 10)"
+[[ "$okr" -ge "$BURST" && "$okr" -lt 10 ]] && ok_ "лимит syn4_443 действует и на забаненного: прошло $okr из 10" \
+    || fail_ "лимит syn4_443 на забаненном: прошло $okr из 10, ждал от $BURST до 9"
+grew "…остальные срезал SYN-rate" c_synflood "$c0"
+# адрес и в бане, и в наборе: бан пропустил на 443 — решает набор
+ip netns exec "$SRV" nft add element inet na_filter scanner_v4 '{ 10.77.0.14 }'; ban 4 10.77.0.14
+c0="$(cnt c_scanner)"; a0="$(cnt c_autoban)"
+check "забаненный из scanner_v4: 443 — drop" 0 "$(tcp 10.77.0.14 443)"
+grew "…его считает набор сканеров" c_scanner "$c0"
+check "…а не бан" "$a0" "$(cnt c_autoban)"
+ip netns exec "$SRV" nft add element inet na_filter tspu_v4 '{ 10.77.0.15, 10.77.0.16 }'; ban 4 10.77.0.15
+c0="$(cnt c_tspu)"
+check "забаненный из tspu_v4: TCP 443 — accept, UDP 443 — drop" "1 0" "$(tcp 10.77.0.15 443) $(udp 10.77.0.15)"
+grew "…его считает набор ТСПУ" c_tspu "$c0"
+check "незабаненный из tspu_v4: 443 — accept, 22 — drop, как раньше" "1 0" "$(tcp 10.77.0.16 443 22)"
+load ab-cc; ban 4 10.77.0.13
+check "потолок одновременных соединений cc4_443 действует на забаненного: при CONN_LIMIT=2 из 5 открылись" 2 "$(hold 10.77.0.13 5)"
+load ab-nohy2; ban 4 10.77.0.16
+check "UDP 443 не объёмный: забаненному TCP 443 — accept, UDP 443 — drop" "1 0" "$(tcp 10.77.0.16 443) $(udp 10.77.0.16)"
+load ab-off; ban 4 10.77.0.17
+check "ручка 0: забаненному закрыто всё, как до правки (80, 443, 22, UDP 443)" "0 0 0 0" \
+      "$(tcp 10.77.0.17 80 443 22) $(udp 10.77.0.17)"
+
 echo
 echo "  прогон: $PASS ok, $FAIL fail"
 [[ "$FAIL" -eq 0 ]] || { echo "NFT-BEHAVIOR: FAIL"; exit 1; }
-echo "NFT-BEHAVIOR: OK (старая схема режет новых, новая — нет; лимит, истечение, SSH ban-once и потолок работают)"
+echo "NFT-BEHAVIOR: OK (старая схема режет новых, новая — нет; лимит, истечение, SSH ban-once и потолок работают; бан не режет клиентские порты)"

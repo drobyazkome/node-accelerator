@@ -37,6 +37,9 @@
 #   PORTSCAN_SKIP_PORTS=""             порты через запятую, SYN на которые анти-скан не считает
 #                                      (клиентские: 443,8444, порт node-agent); пусто — считает
 #                                      все, как в апстриме
+#   AUTOBAN_SKIP_CLIENT_PORTS=1        автобан не режет клиентские порты: TCP 80 и 443 из
+#                                      TCP_PORTS и UDP 443, если он в UDP_BULK_PORTS (Hysteria2);
+#                                      SSH, порт node-agent и остальное режет. 0 — режет всё
 #   CROWDSEC_STRICT=1                  ставить CrowdSec ТОЛЬКО из пиннингованного APT-репо;
 #                                      не поднялся — пропустить (0 = разрешить curl|bash)
 #   UDP_BULK_PORTS=""                  порты объёмного UDP-туннеля (Hysteria2/TUIC): свой,
@@ -156,6 +159,15 @@ if [[ -n "$PORTSCAN_SKIP_PORTS" && ! "$PORTSCAN_SKIP_PORTS" =~ ^[0-9]{1,5}(,[0-9
     err "PORTSCAN_SKIP_PORTS=«${PORTSCAN_SKIP_PORTS}» — ждал порты через запятую, например 443,8444,2222"
     exit 1
 fi
+# Автобан не действует на клиентские порты (форк, 29.12.2026). В autoban_* адрес попадает по
+# голым SYN — на закрытые порты (анти-скан) или на SSH, — рукопожатие для этого не нужно, и
+# источник подделывается: ≈ 62 пакета с чужого адреса на час отрезали от узла клиента, NAT
+# оператора или мониторинг. Сканеру же бан на 443 ничего не закрывал: сайт на 80/443 виден
+# всем и так. Поэтому TCP 80 и 443 (те, что есть в TCP_PORTS) и UDP 443 при включённом
+# Hysteria2 (порт в UDP_BULK_PORTS) автобан пропускает дальше по цепочке — к scanner_*,
+# tspu_*, анти-спуфу и per-IP лимитам; SSH, порт node-agent, ICMP и прочее режет, как режал.
+# Опубликованных Docker-портов (DNAT_GUARD) ручка не касается. 0 — режет всё, как до правки.
+AUTOBAN_SKIP_CLIENT_PORTS="${AUTOBAN_SKIP_CLIENT_PORTS:-1}"
 # Наблюдение по /24 на клиентских портах (форк, 29.09.2026): только лог, без drop.
 # Видно, когда одна подсеть открывает сверх OBS_NET_RATE новых соединений в минуту
 # (сканер, стенд, оператор с общим выходом), — до того, как решать про лимит. Правило
@@ -361,7 +373,7 @@ done
 # enum-флаги 0/1 (+auto где уместно)
 for _k in ENABLE_PORTSCAN_BAN ENABLE_CROWDSEC ENABLE_SYNPROXY ENABLE_BANONCE \
           ENABLE_BLOCKLISTS BLOCK_TOR ENABLE_CTGUARD NA_CTG_ENFORCE CROWDSEC_STRICT DNAT_GUARD UDP_AMP_DROP \
-          ENABLE_SCANNERS SCANNER_FEEDS; do
+          ENABLE_SCANNERS SCANNER_FEEDS AUTOBAN_SKIP_CLIENT_PORTS; do
     [[ "${!_k}" =~ ^[01]$ ]] || { err "$_k='${!_k}' — ожидается 0 или 1"; exit 1; }
 done
 [[ "$SCANNER_ASN_SOURCE" =~ ^(auto|ripestat|whois)$ ]] || { err "SCANNER_ASN_SOURCE должно быть auto|ripestat|whois"; exit 1; }
@@ -1341,6 +1353,24 @@ if [[ -n "$PORTSCAN" ]]; then
     fi
 fi
 
+# Что автобан пропускает (AUTOBAN_SKIP_CLIENT_PORTS — в «Параметрах»). Условие стоит в самом
+# правиле бана, одно на семейство: место в цепочке, число правил и счётчик c_autoban прежние.
+# Порт, занятый и под SSH или под node-agent (NP_EFF, с автодетектом), под баном остаётся: это
+# уже не клиентский порт. На порту под SYNPROXY наборы scanner_* и tspu_* не действуют ни на
+# кого (рукопожатие завершает synproxy выше них) — забаненного там держит только SYN-rate.
+AUTOBAN_SKIP=""; AUTOBAN_SKIP_TCP=""
+if [[ "$AUTOBAN_SKIP_CLIENT_PORTS" == "1" ]]; then
+    for p in 80 443; do
+        [[ ",${TCP_PORTS}," == *",${p},"* && ",${SSH_EFF},${NP_EFF}," != *",${p},"* ]] || continue
+        AUTOBAN_SKIP_TCP+="${AUTOBAN_SKIP_TCP:+,}$p"
+        AUTOBAN_SKIP+="${AUTOBAN_SKIP:+, }tcp . $p"
+    done
+    if [[ ",${UDP_PORTS}," == *",443,"* && ",${UDP_BULK_PORTS}," == *",443,"* ]]; then
+        AUTOBAN_SKIP+="${AUTOBAN_SKIP:+, }udp . 443"
+    fi
+    if [[ -n "$AUTOBAN_SKIP" ]]; then AUTOBAN_SKIP="meta l4proto . th dport != { ${AUTOBAN_SKIP} } "; fi
+fi
+
 # ─── SYNPROXY (опционально, done-right) ──────────────────────────────────────
 # ⚠️ На VPN-relay (профиль connect-and-hold / PPS-флуд) SYNPROXY обычно ИЗБЫТОЧЕН:
 # его единственный реальный плюс — анти-спуф SYN — уже закрыт tcp_syncookies=1 +
@@ -1388,13 +1418,19 @@ elif [[ "$ENABLE_SYNPROXY" == "1" ]]; then
         [[ "$ENABLE_BLOCKLISTS" == "1" ]] && _sp_bl="
         tcp dport { ${SP_SET} } ip  saddr @blocklist_v4 ip  saddr != @whitelist_v4 counter name c_blocklist drop
         tcp dport { ${SP_SET} } ip6 saddr @blocklist_v6 ip6 saddr != @whitelist_v6 counter name c_blocklist drop"
-        SYNPROXY_IN="        # SYNPROXY (до invalid-drop; бан/блок-листы/SYN-rate — раньше него, whitelist сильнее бана)
-        tcp dport { ${SP_SET} } ip  saddr @autoban_v4 ip  saddr != @whitelist_v4 counter name c_autoban drop
-        tcp dport { ${SP_SET} } ip6 saddr @autoban_v6 ip6 saddr != @whitelist_v6 counter name c_autoban drop$_sp_bl
+        # порты, которые автобан пропускает, не режет и эта пара правил; не осталось — её нет
+        _sp_ab=""; _sp_abp=""
+        for p in ${SP_SET//,/ }; do
+            [[ ",${AUTOBAN_SKIP_TCP}," == *",${p},"* ]] || _sp_abp+="${_sp_abp:+,}$p"
+        done
+        [[ -n "$_sp_abp" ]] && _sp_ab="
+        tcp dport { ${_sp_abp} } ip  saddr @autoban_v4 ip  saddr != @whitelist_v4 counter name c_autoban drop
+        tcp dport { ${_sp_abp} } ip6 saddr @autoban_v6 ip6 saddr != @whitelist_v6 counter name c_autoban drop"
+        SYNPROXY_IN="        # SYNPROXY (до invalid-drop; бан/блок-листы/SYN-rate — раньше него, whitelist сильнее бана)$_sp_ab$_sp_bl
         tcp dport { ${SP_SET} } ct state untracked ip  saddr != @whitelist_v4 update @spsyn4 { ip saddr limit rate over ${SYN_RATE}/second burst ${SYN_BURST} packets } jump synflood_drop
         tcp dport { ${SP_SET} } ct state untracked ip6 saddr != @whitelist_v6 update @spsyn6 { ip6 saddr limit rate over ${SYN_RATE}/second burst ${SYN_BURST} packets } jump synflood_drop
         tcp dport { ${SP_SET} } ct state invalid,untracked synproxy mss ${SP_MSS} wscale 7 timestamp sack-perm"
-        unset _sp_bl
+        unset _sp_bl _sp_ab _sp_abp
         rate_set spsyn4 ipv4_addr "$SYN_RATE" "$SYN_BURST" second
         rate_set spsyn6 ipv6_addr "$SYN_RATE" "$SYN_BURST" second
         warn "SYNPROXY: nf_conntrack_tcp_loose=0 действует на ВЕСЬ хост — TCP-сессии, пережившие сброс conntrack или простоявшие дольше CT_EST_TIMEOUT без пакетов (SSH без keepalive), будут сброшены как invalid"
@@ -1765,8 +1801,8 @@ $SYNPROXY_IN
 $FLEET_ACCEPT
 $INCLUDE_INPUT
         # уже забаненные
-        ip  saddr @autoban_v4 counter name c_autoban drop
-        ip6 saddr @autoban_v6 counter name c_autoban drop
+        ip  saddr @autoban_v4 ${AUTOBAN_SKIP}counter name c_autoban drop
+        ip6 saddr @autoban_v6 ${AUTOBAN_SKIP}counter name c_autoban drop
 $BLOCKLIST_DROP
 $SCANNER_DROP
 
@@ -3591,6 +3627,7 @@ save_conf "$CONF_DIR/protect.conf" \
     ICMP_RATE ICMP_BURST SSH_RATE SSH_BURST SSH_BAN_TIME \
     SSH_NET_RATE SSH_NET_BURST OBS_NET_PORTS OBS_NET_RATE OBS_NET_BURST \
     PORTSCAN_BAN_TIME PORTSCAN_RATE PORTSCAN_BURST PORTSCAN_LOG_RATE PORTSCAN_LOG_BURST PORTSCAN_SKIP_PORTS \
+    AUTOBAN_SKIP_CLIENT_PORTS \
     ENABLE_PORTSCAN_BAN ENABLE_CROWDSEC CROWDSEC_STRICT ENABLE_SYNPROXY \
     ENABLE_BLOCKLISTS BLOCK_TOR BLOCKLIST_REFRESH ENABLE_BANONCE SUSPECT_TIME \
     ENABLE_SCANNERS SCANNER_REFRESH SCANNER_ASN_SOURCE SCANNER_ASN_MAX_PREFIXES \

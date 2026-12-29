@@ -38,6 +38,8 @@
 #  17. пиры панели переживают повторный прогон (auto сохраняется словом auto).
 #  18. NODE_PORT в TCP_PORTS при whitelist-only — отказ до применения.
 #  19. na-scanner-update: v6 custom-файла — в свой набор, пустой v6 очищает набор.
+#  20. AUTOBAN_SKIP_CLIENT_PORTS (29.12.2026): автобан не режет TCP 80/443 и UDP 443 с HY2;
+#      остальные правила input на своих местах, ручка 0 — прежний текст.
 #
 # Не требует root/сети/nft/systemd. Запуск: bash tests/protect-unit.sh
 # Проверить на старой версии:  NA_PROTECT_SH=<путь> bash tests/protect-unit.sh  (упадёт)
@@ -1128,6 +1130,110 @@ IPS
     check "…scanner_v4 из фида" 1 "$(grep -c '^add element inet na_filter scanner_v4 { 198.18.0.0/24 }$' "$S/applied.nft" 2>/dev/null || true)"
     check "…scanner_v6 не тронут" 0 "$(grep -c 'scanner_v6' "$S/applied.nft" 2>/dev/null || true)"
 fi
+
+# ─── 20. AUTOBAN_SKIP_CLIENT_PORTS: бан не отрезает клиентские порты ─────────
+# В autoban_* адрес попадает по голым SYN, источник которых подделывается: ≈ 62 пакета с
+# чужого адреса на час отрезали от узла клиента, NAT оператора или мониторинг (29.12.2026).
+# Окружение — как у прямого узла флота: 80/443, node-agent 2222, анти-спуф-фрагмент соседей
+# в input.d, наборы сканеров и ТСПУ. Поведение на настоящем ядре — tests/nft-behavior.sh, 9.
+echo "== 20. AUTOBAN_SKIP_CLIENT_PORTS: бан не действует на TCP 80/443 и UDP 443 (HY2) =="
+A="$T/ab"; mk_apply "$A"
+mkdir -p "$A/conf/na_filter.d/input" "$A/conf/na_filter.d/table"
+printf '    set neighbor_v4 { type ipv4_addr; flags interval; elements = { 192.0.2.0/24 } }\n    counter c_neighbor { packets 0 bytes 0 }\n' \
+    > "$A/conf/na_filter.d/table/zz-neighbor-drop.nft"
+printf '        ip saddr @neighbor_v4 tcp dport 443 counter name c_neighbor drop\n' \
+    > "$A/conf/na_filter.d/input/zz-neighbor-drop.nft"
+DIRECT=("TCP_PORTS=80,443" NODE_PORT=2222 WHITELIST=198.51.100.4 ENABLE_SCANNERS=1
+        "PORTSCAN_SKIP_PORTS=443,2222" SSH_NET_RATE=20 OBS_NET_PORTS=443)
+HY2=(UDP_PORTS=443 UDP_BULK_PORTS=443)
+OLD4='ip saddr @autoban_v4 counter name c_autoban drop'
+OLD6='ip6 saddr @autoban_v6 counter name c_autoban drop'
+# правило бана в input (в forward у dnat_guard своё, со счётчиком c_dnat_guard)
+ban() { grep -E "^ *$1 +saddr @autoban_.*c_autoban drop\$" "$2" | tr -s ' ' | sed 's/^ //' || true; }
+abgen() {   # abgen <файл> [VAR=знач…] → сгенерированный ruleset в <файл>; не вышло — пустой файл и провал
+    local dst="$1" src; shift
+    # вывод целиком, потом первая строка: gen | head -1 на отказе генерации — SIGPIPE под pipefail
+    src=$(gen "${DIRECT[@]}" "$@"); src="${src%%$'\n'*}"
+    : > "$dst"
+    if [[ -f "$src" ]]; then cat "$src" > "$dst"; rm -f "$src"
+    else checkf "DRY_RUN не дал файла ($*): $(gen "${DIRECT[@]}" "$@" | tail -2)"; fi
+}
+R="$T/ab-on.nft"; abgen "$R" "${HY2[@]}"
+SKIPSET='meta l4proto . th dport != { tcp . 80, tcp . 443, udp . 443 }'
+check "по умолчанию, HY2 включён: v4 пропускает TCP 80/443 и UDP 443" \
+      "ip saddr @autoban_v4 $SKIPSET counter name c_autoban drop" "$(ban ip "$R")"
+check "…v6 — так же" "ip6 saddr @autoban_v6 $SKIPSET counter name c_autoban drop" "$(ban ip6 "$R")"
+# neighbor-drop.sh (vpn) вставляет фрагмент перед «# уже забаненные» — якорь один, правило сразу под ним
+n=$(line '# уже забаненные' "$R" || true); b=$(line '^ *ip  saddr @autoban_v4 .*c_autoban drop$' "$R" || true)
+check "«# уже забаненные» — одна, правило бана сразу под ней" "1 1" \
+      "$(grep -c '# уже забаненные' "$R" || true) $(( ${b:-0} - ${n:-0} ))"
+# порядок input: каждый якорь — строкой ниже предыдущего
+prev=0; bad=""
+while IFS= read -r pat; do
+    n=$(line "$pat" "$R" || true)
+    if [[ -z "$n" ]]; then bad+=" нет[$pat]"; elif (( n <= prev )); then bad+=" выше[$pat]"; else prev=$n; fi
+done <<'ORDER'
+ip  saddr @whitelist_v4 accept
+ip saddr @neighbor_v4 tcp dport 443
+^ *ip  saddr @autoban_v4 .*c_autoban drop$
+^ *ip6 saddr @autoban_v6 .*c_autoban drop$
+ip  saddr @scanner_v4 counter
+^ *ip  saddr @scanner_v4 drop
+ip  saddr @tspu_v4 tcp dport != { 80, 443 } drop
+ip saddr @bogon_v4 counter
+update @syn4net_22
+update @ssh4
+update @obs4net
+meter cc4_443
+update @syn4_443
+tcp dport 443 ct state new accept
+update @udp4_443
+tcp dport { 2222 } ct state new counter name c_nodeport drop
+update @psc4
+ORDER
+check "порядок input: whitelist, соседи, бан, сканеры, ТСПУ, bogon, SSH, лимиты 443, node-agent, анти-скан" "" "$bad"
+O="$T/ab-off.nft"; abgen "$O" "${HY2[@]}" AUTOBAN_SKIP_CLIENT_PORTS=0
+check "ручка 0 — прежние правила" "$OLD4|$OLD6" "$(ban ip "$O")|$(ban ip6 "$O")"
+d=$(diff <(grep -v '^# node-accelerator' "$O") <(grep -v '^# node-accelerator' "$R") | grep '^[<>]' || true)
+check "ручка меняет в ruleset ровно два правила — бан v4 и v6" "4 4" \
+      "$(printf '%s\n' "$d" | grep -c . || true) $(printf '%s\n' "$d" | grep -c '@autoban_v[46] .*c_autoban drop$' || true)"
+only() {   # only «описание» «ожидаемый набор или пусто» [VAR=знач…]
+    local what="$1" set_="$2" w4="$OLD4" w6="$OLD6"; shift 2
+    if [[ -n "$set_" ]]; then
+        w4="ip saddr @autoban_v4 meta l4proto . th dport != { $set_ } counter name c_autoban drop"
+        w6="ip6 saddr @autoban_v6 meta l4proto . th dport != { $set_ } counter name c_autoban drop"
+    fi
+    abgen "$T/ab-v.nft" "$@"
+    check "$what" "$w4|$w6" "$(ban ip "$T/ab-v.nft")|$(ban ip6 "$T/ab-v.nft")"
+}
+only "HY2 нет (UDP_PORTS=none): только TCP 80 и 443" "tcp . 80, tcp . 443" UDP_PORTS=none
+only "UDP 443 открыт, но не объёмный — под баном остаётся" "tcp . 80, tcp . 443" UDP_PORTS=443
+only "80 не в TCP_PORTS — исключение только у 443" "tcp . 443" TCP_PORTS=443,2087 UDP_PORTS=none
+only "клиентских 80/443 нет — прежние правила" "" TCP_PORTS=2087,4430 OBS_NET_PORTS= UDP_PORTS=none
+only "443 занят и под SSH — под баном остаётся" "tcp . 80" SSH_PORT=443 UDP_PORTS=none
+only "443 занят и под node-agent, открытый всем, — под баном остаётся" "tcp . 80" \
+    NODE_PORT=443 NODE_PORT_WHITELIST_ONLY=0 UDP_PORTS=none
+only "80 занят и под node-agent — под баном остаётся" "tcp . 443" \
+    NODE_PORT=80 NODE_PORT_WHITELIST_ONLY=0 UDP_PORTS=none
+# SYNPROXY: бан перед synproxy — только для портов, которые он и должен резать
+sp() { grep -cE "$1" "$T/ab-sp.nft" || true; }
+abgen "$T/ab-sp.nft" UDP_PORTS=none ENABLE_SYNPROXY=1
+check "SYNPROXY на 80,443: пары бана перед synproxy нет, сам synproxy есть" "0 1" \
+      "$(sp '^ *tcp dport \{[^}]*\} +ip6? +saddr @autoban_') $(sp 'synproxy mss')"
+abgen "$T/ab-sp.nft" UDP_PORTS=none ENABLE_SYNPROXY=1 TCP_PORTS=80,443,8443
+check "SYNPROXY на 80,443,8443: пара бана — только на 8443" "2 2" \
+      "$(sp '^ *tcp dport \{[^}]*\} +ip6? +saddr @autoban_') $(sp '^ *tcp dport \{ 8443 \} +ip6? +saddr @autoban_v[46] ip6? +saddr != @whitelist_v[46] counter name c_autoban drop$')"
+out=$(gen "${DIRECT[@]}" AUTOBAN_SKIP_CLIENT_PORTS=да)
+check "мусор в AUTOBAN_SKIP_CLIENT_PORTS — отказ до генерации" "нет файла 1" \
+      "$(printf '%s\n' "$out" | head -1) $(printf '%s\n' "$out" | grep -c "AUTOBAN_SKIP_CLIENT_PORTS='да'" || true)"
+# старая версия ручки не знает и файл создаёт; на macOS он занял бы имя следующему прогону
+out=$(head -1 <<<"$out"); if [[ -f "$out" ]]; then rm -f "$out"; fi
+# ре-ран: ручка живёт в protect.conf, иначе следующий прогон без ENV вернул бы умолчание
+run_apply "$A" "${DIRECT[@]}" UDP_PORTS=none
+check "настоящий прогон прошёл, ручка сохранена в protect.conf" "0 1" \
+      "$rc $(grep -c 'AUTOBAN_SKIP_CLIENT_PORTS:=1' "$A/conf/protect.conf" 2>/dev/null || true)"
+run_apply "$A" "${DIRECT[@]}" UDP_PORTS=none AUTOBAN_SKIP_CLIENT_PORTS=0; run_apply "$A"
+check "ре-ран без ENV держит сохранённый 0" "0 $OLD4" "$rc $(ban ip "$A/conf/na_filter.nft" 2>/dev/null || true)"
 
 echo
 echo "итого: ok=$PASS fail=$FAIL"

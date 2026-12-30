@@ -620,7 +620,7 @@ else
     check "v4: не-TCP и не-ICMP из tspu_v4 — drop" 1 "$(has 'ip  saddr @tspu_v4 meta l4proto != { tcp, icmp } drop')"
     check "v4: ICMP из tspu_v4, кроме echo-request, — drop" 1 "$(has 'ip  saddr @tspu_v4 icmp type != echo-request drop')"
     check "v4: TCP из tspu_v4 вне 80/443 — drop" 1 "$(has 'ip  saddr @tspu_v4 tcp dport != { 80, 443 } drop')"
-    check "v6: не-TCP и не-ICMPv6 из tspu_v6 — drop" 1 "$(has 'ip6 saddr @tspu_v6 meta l4proto != { tcp, ipv6-icmp } drop')"
+    check "v6: не-TCP и не-ICMPv6 из tspu_v6 — drop" 1 "$(has 'ip6 saddr @tspu_v6 meta l4proto != { tcp, icmpv6 } drop')"
     check "v6: ICMPv6 из tspu_v6, кроме echo-request (и NDP), — drop" 1 "$(has 'ip6 saddr @tspu_v6 icmpv6 type != echo-request drop')"
     check "v6: TCP из tspu_v6 вне 80/443 — drop" 1 "$(has 'ip6 saddr @tspu_v6 tcp dport != { 80, 443 } drop')"
     check "прежней формы «всё не-TCP — drop» нет" 0 "$(grep -cE 'saddr @tspu_v[46] meta l4proto != tcp drop' "$f")"

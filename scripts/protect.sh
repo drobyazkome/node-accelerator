@@ -1794,6 +1794,7 @@ if [[ "$ENABLE_SCANNERS" == "1" ]]; then
     # правила drop не меняются, по их тексту vpn сверяет разделение фидов. c_scanner —
     # отброшенное наборами scanner_*; c_tspu — всё от tspu_* мимо scanner_*, дошедшее до
     # блока ТСПУ (и отброшенное, и SYN на 80/443, и пинг, ушедший к общему лимиту).
+    # icmpv6 знает сам nft, а имя ipv6-icmp берётся из /etc/protocols: без netbase правило не грузилось.
     SCANNER_DROP="        # масс-сканеры (ASN-лист + префикс-фиды) — обновляет na-scanner-update
         ip  saddr @scanner_v4 counter name c_scanner
         ip6 saddr @scanner_v6 counter name c_scanner
@@ -1805,7 +1806,7 @@ if [[ "$ENABLE_SCANNERS" == "1" ]]; then
         ip  saddr @tspu_v4 meta l4proto != { tcp, icmp } drop
         ip  saddr @tspu_v4 icmp type != echo-request drop
         ip  saddr @tspu_v4 tcp dport != { 80, 443 } drop
-        ip6 saddr @tspu_v6 meta l4proto != { tcp, ipv6-icmp } drop
+        ip6 saddr @tspu_v6 meta l4proto != { tcp, icmpv6 } drop
         ip6 saddr @tspu_v6 icmpv6 type != echo-request drop
         ip6 saddr @tspu_v6 tcp dport != { 80, 443 } drop"
 fi
@@ -2264,14 +2265,14 @@ lost_rules() {
             # UDP_AMP_DROP=0), «весь tcp/udp» режима open (возврат в strict). Лишний порт или адрес в них — ручной
             amp = bare ~ /^udp sport .* counter name "?c_udp_amp"? drop$/; lim = bare ~ /(meter |@)o(cc|syn|udp)[46] /
             # форк: исключения портов в автобане, ТСПУ и анти-скане (AUTOBAN_SKIP_CLIENT_PORTS, ENABLE_SCANNERS,
-            # PORTSCAN_SKIP_PORTS) и исходящая гигиена — их шлюз и WAN меняются вместе с узлом
+            # PORTSCAN_SKIP_PORTS; 6 и 17 — tcp и udp без /etc/protocols) и исходящая гигиена — их шлюз и WAN меняются вместе с узлом
             skp = skips(bare); net24 = bare ~ /(meter |@)(syn4net_[0-9]+|obs4net) /
             if (chain == "output" && (bare ~ /^tcp dport \{ 25, 465, 587 \} ct state new / || bare ~ /^oifname .* ip daddr != .* ip daddr \{ 10\.0\.0\.0\/8, .* ct state new /)) next
             for (i = 1; i <= n; i++) {
                 if (amp && T[i] ~ /^порт (17|19|53|123|389|1900|11211)$/) continue
                 if (lim && T[i] ~ /^протокол (tcp|udp)$/) continue
                 if (net24 && T[i] == "адрес 255.255.255.0") continue
-                if (skp && T[i] ~ /^(отрицание порта|порт (tcp|udp|\.|80|443))$/) continue
+                if (skp && T[i] ~ /^(отрицание порта|порт (tcp|udp|6|17|\.|80|443))$/) continue
                 if (!(T[i] in base) && !(T[i] ~ /^@/ && (substr(T[i], 2) in known || ours(substr(T[i], 2))))) lost = 1
             }
             if (lost && !seen[id]++) print (chain == "" ? "?" : chain) "\t" line

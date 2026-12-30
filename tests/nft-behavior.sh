@@ -18,6 +18,8 @@
 #   9. автобан не отрезает клиентские порты (AUTOBAN_SKIP_CLIENT_PORTS): адрес, попавший в бан
 #      по одним голым SYN, проходит на TCP 80/443 и UDP 443 с Hysteria2, а на 22, node-agent и
 #      ping — нет; лимиты 443, наборы сканеров и ТСПУ на забаненного действуют как на всех.
+#  10. MGMT_BLOCKLIST_URLS: адрес из списка не проходит на SSH и порт node-агента, а на клиентский
+#      порт — проходит; whitelist сильнее списка.
 # Размер набора и пол timeout ужаты ручками NA_RATE_SET_SIZE/NA_RATE_TO_*, чтобы проверить
 # переполнение и истечение за секунды.
 #
@@ -69,7 +71,7 @@ OUT="$(TERM=dumb NA_NO_LOCK=1 DRY_RUN=1 REMNAWAVE_NONINTERACTIVE=1 ENABLE_CROWDS
        bash "$T/scripts/protect.sh" 2>&1)" || { echo "$OUT" | tail -20; echo "[x] генерация SYNPROXY-варианта не прошла"; exit 1; }
 F="$(sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' <<<"$OUT" | sed -nE 's/.*Генерация nftables → (\/tmp\/na_filter\.[A-Za-z0-9]+\.nft).*/\1/p' | tail -1)"
 cp "$F" "$T/ruleset-sp.nft"; rm -f "$F"
-# варианты для раздела 9 — порты прямого узла: с Hysteria2, без неё, с выключенной ручкой и с
+# варианты для раздела 9 (форк) — порты прямого узла: с Hysteria2, без неё, с выключенной ручкой и с
 # малым CONN_LIMIT (SYN-rate в нём не мешает). Поля: имя UDP_BULK_PORTS ручка CONN_LIMIT rate burst
 for v in "ab 443 1 2048 $RATE $BURST" "ab-nohy2 none 1 2048 $RATE $BURST" \
          "ab-off 443 0 2048 $RATE $BURST" "ab-cc 443 1 2 100 200"; do
@@ -82,6 +84,16 @@ for v in "ab 443 1 2048 $RATE $BURST" "ab-nohy2 none 1 2048 $RATE $BURST" \
     F="$(sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' <<<"$OUT" | sed -nE 's/.*Генерация nftables → (\/tmp\/na_filter\.[A-Za-z0-9]+\.nft).*/\1/p' | tail -1)"
     cp "$F" "$T/ruleset-$n.nft"; rm -f "$F"
 done
+# вариант со списком оператора: SSH_PORT оставлен и в TCP_PORTS второго файла (путь через synproxy)
+gen_mgmt() {   # gen_mgmt <файл> [VAR=знач…]
+    local out="$1"; shift
+    OUT="$(env TERM=dumb NA_NO_LOCK=1 DRY_RUN=1 REMNAWAVE_NONINTERACTIVE=1 ENABLE_CROWDSEC=0 UDP_PORTS=none \
+           MGMT_BLOCKLIST_URLS=https://lists.example.com/ips.txt "$@" bash "$T/scripts/protect.sh" 2>&1)" || { echo "$OUT" | tail -20; echo "[x] генерация варианта MGMT_BLOCKLIST_URLS не прошла"; exit 1; }
+    F="$(sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' <<<"$OUT" | sed -nE 's/.*Генерация nftables → (\/tmp\/na_filter\.[A-Za-z0-9]+\.nft).*/\1/p' | tail -1)"
+    cp "$F" "$out"; rm -f "$F"
+}
+gen_mgmt "$T/ruleset-mgmt.nft" TCP_PORTS=8443 NODE_PORT=2222 NODE_PORT_WHITELIST_ONLY=0
+gen_mgmt "$T/ruleset-mgmt-sp.nft" TCP_PORTS=22,8443 NODE_PORT=none ENABLE_SYNPROXY=1 FLEET_SYNC=1 REMNAWAVE_URL=https://panel.example.com REMNAWAVE_TOKEN=ci-token
 # timeout набора = max(пол, 2× восстановление корзины): 3/2 с → 2 с × 2 = 4 с
 SET_TO=4
 
@@ -238,7 +250,12 @@ ip netns exec "$SRV" nft add element inet na_filter whitelist_v4 '{ 10.77.0.18 }
 check "DNAT: whitelist сильнее autoban" 1 "$(connects 10.77.0.18 10.77.0.1 9090 1)"
 
 echo "== 8. SYNPROXY: рукопожатие на защищённом порту завершается =="
-if modprobe nft_synproxy 2>/dev/null || [[ -d /sys/module/nft_synproxy ]]; then
+IFS=. read -r KMAJ KMIN _ <<<"$(uname -r)"; KMIN="${KMIN%%[!0-9]*}"
+if (( KMAJ < 5 || ( KMAJ == 5 && KMIN < 14 ) )); then
+    # protect требует ядро 5.14+: на более старом ставит защиту без synproxy и говорит об этом
+    grep -q 'synproxy mss' "$T/ruleset-sp.nft" && fail_ "ядро $(uname -r): synproxy в ruleset, хотя protect обещает его только с 5.14" \
+        || ok_ "ядро $(uname -r) старше 5.14 — ruleset без synproxy, как и обещано"
+elif modprobe nft_synproxy 2>/dev/null || [[ -d /sys/module/nft_synproxy ]]; then
     ip netns exec "$SRV" sysctl -q -w net.netfilter.nf_conntrack_tcp_loose=0
     grep -q 'synproxy mss' "$T/ruleset-sp.nft" && ok_ "SYNPROXY в ruleset (не degraded: до v4.2 проверялся несуществующий модуль nf_synproxy)" \
         || fail_ "SYNPROXY-вариант сгенерирован без synproxy (degraded)"
@@ -384,6 +401,28 @@ check "UDP 443 не объёмный: забаненному TCP 443 — accept,
 load ab-off; ban 4 10.77.0.17
 check "ручка 0: забаненному закрыто всё, как до правки (80, 443, 22, UDP 443)" "0 0 0 0" \
       "$(tcp 10.77.0.17 80 443 22) $(udp 10.77.0.17)"
+
+echo "== 10. MGMT_BLOCKLIST_URLS: список действует только на порты управления =="
+ip netns exec "$SRV" sysctl -q -w net.netfilter.nf_conntrack_tcp_loose=1
+if ip netns exec "$SRV" nft -f "$T/ruleset-mgmt.nft"; then
+    check "до списка адрес проходит на SSH, node-порт и клиентский" "1/1/1" "$(connects 10.77.0.17 10.77.0.1 22 1)/$(connects 10.77.0.17 10.77.0.1 2222 1)/$(connects 10.77.0.17 10.77.0.1 8443 1)"
+    ip netns exec "$SRV" nft add element inet na_filter mgmt_blocklist_v4 '{ 10.77.0.17 }'
+    check "адрес из списка: SSH и node-порт закрыты, клиентский порт открыт" "0/0/1" "$(connects 10.77.0.17 10.77.0.1 22 1)/$(connects 10.77.0.17 10.77.0.1 2222 1)/$(connects 10.77.0.17 10.77.0.1 8443 1)"
+    check "адрес не из списка по-прежнему проходит на SSH" 1 "$(connects 10.77.0.18 10.77.0.1 22 1)"
+    [[ "$(cnt c_mgmt_list)" -gt 0 ]] && ok_ "счётчик c_mgmt_list вырос" || fail_ "счётчик c_mgmt_list не вырос"
+    ip netns exec "$SRV" nft add element inet na_filter whitelist_v4 '{ 10.77.0.17 }'
+    check "whitelist сильнее списка" 1 "$(connects 10.77.0.17 10.77.0.1 22 1)"
+else
+    fail_ "ruleset с MGMT_BLOCKLIST_URLS не загрузился"
+fi
+if grep -q 'synproxy mss' "$T/ruleset-mgmt-sp.nft"; then
+    ip netns exec "$SRV" sysctl -q -w net.netfilter.nf_conntrack_tcp_loose=0
+    ip netns exec "$SRV" nft -f "$T/ruleset-mgmt-sp.nft" || fail_ "ruleset MGMT_BLOCKLIST_URLS + SYNPROXY не загрузился"
+    ip netns exec "$SRV" nft add element inet na_filter mgmt_blocklist_v4 '{ 10.77.0.17 }'
+    check "SSH оставлен и в TCP_PORTS под SYNPROXY: список решается до рукопожатия, клиентский порт открыт" "0/1" "$(connects 10.77.0.17 10.77.0.1 22 1)/$(connects 10.77.0.17 10.77.0.1 8443 1)"
+    ip netns exec "$SRV" nft add element inet na_filter na_fleet_v4 '{ 10.77.0.17 }'
+    check "нода флота сильнее списка и под SYNPROXY" 1 "$(connects 10.77.0.17 10.77.0.1 22 1)"
+fi
 
 echo
 echo "  прогон: $PASS ok, $FAIL fail"

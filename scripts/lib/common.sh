@@ -6,7 +6,14 @@
 # Версия тулкита — ЕДИНСТВЕННЫЙ источник. Пишется в installed-маркеры и отдаётся
 # в na-diagnose/na-report --json, чтобы флот-мониторинг видел version-drift по нодам.
 # shellcheck disable=SC2034
-NA_VERSION="4.2-rw8"
+NA_VERSION="4.5-rw1"
+
+# `su` без «-» на Debian оставляет PATH обычного пользователя: nft, sysctl и ethtool «не найдены», и
+# откат печатал «удалены», не тронув живую таблицу с policy drop. Дописываем sbin в конец.
+for _p in /usr/local/sbin /usr/sbin /sbin; do
+    [[ ":$PATH:" == *":$_p:"* ]] || PATH+=":$_p"
+done
+export PATH; unset _p
 
 # Числа — только с десятичной ТОЧКОЙ, сообщения утилит — на C. На ноде с LANG/LC_ALL=
 # de_DE.UTF-8 mawk читал «0.35» из /proc/loadavg как 0 (в JSON уезжал "load1":0), printf
@@ -14,24 +21,44 @@ NA_VERSION="4.2-rw8"
 # (аудит флота); локализованный вывод утилит (`free`: «Speicher:» вместо «Mem:») ломал
 # разбор. Явный LC_ALL=C/POSIX/C.UTF-8 уважаем — он и так даёт ровно это. Любой другой
 # LC_ALL перебил бы LC_* — переносим его в LANG: кодировка и кириллица в выводе остаются
-# как были (а с ними и разбор «д/Д» в подтверждениях), фиксируем числа и сообщения.
+# как были (а с ними и разбор «д/Д» в подтверждениях), фиксируем числа, сообщения и порядок
+# сортировки: `sort` в en_US/ru_RU ставит 10.0.0.1 раньше 5.6.7.8 и «ssh.service» после
+# «sshd.service» — списки в отчётах и сравнения строк зависели от локали входа.
 case "${LC_ALL:-}" in
     C|POSIX|C.UTF-8|C.utf8) ;;
     *)
         [[ -n "${LC_ALL:-}" ]] && export LANG="$LC_ALL"
         unset LC_ALL
-        export LC_NUMERIC=C LC_MESSAGES=C ;;
+        export LC_NUMERIC=C LC_MESSAGES=C LC_COLLATE=C ;;
 esac
 
+# Цвета — только в терминал. Под `nohup … > log` / `curl | bash > log` / `na-diagnose > f`
+# коды цвета уезжали в файл так же, как курсорные до issue #28: `grep '\[+\]'` по логу
+# раскатки спотыкался о `\033[0;32m[+]`. NO_COLOR (no-color.org) и TERM=dumb выключают их
+# и в терминале. Решение принимается один раз, при подключении — по stdout вызывающего.
 # shellcheck disable=SC2034
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
-BLUE='\033[0;34m'; CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
+if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != dumb ]]; then
+    RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+    BLUE='\033[0;34m'; CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
+else
+    RED=''; GREEN=''; YELLOW=''; BLUE=''; CYAN=''; BOLD=''; NC=''
+fi
 
 info()  { printf "%b[*]%b %s\n" "$BLUE"   "$NC" "$*"; }
 ok()    { printf "%b[+]%b %s\n" "$GREEN"  "$NC" "$*"; }
 warn()  { printf "%b[!]%b %s\n" "$YELLOW" "$NC" "$*"; }
 err()   { printf "%b[x]%b %s\n" "$RED"    "$NC" "$*" >&2; }
-title() { printf "\n%b== %s ==%b\n" "$BOLD" "$*" "$NC"; }
+# Заголовок секции. В терминале — линейка в стиле меню; в файл/пайп — прежний `== X ==`
+# (по нему грепают логи раскатки).
+title() {
+    if [[ -t 1 && "${TERM:-dumb}" != dumb ]]; then
+        local l n=$(( 56 - ${#1} )); (( n < 4 )) && n=4
+        printf -v l '%*s' "$n" ''
+        printf "\n%b── %s %s%b\n" "$BOLD" "$*" "${l// /─}" "$NC"
+    else
+        printf "\n%b== %s ==%b\n" "$BOLD" "$*" "$NC"
+    fi
+}
 hr()    { printf '%b%s%b\n' "$CYAN" "────────────────────────────────────────────────────" "$NC"; }
 
 # Статус-строка для диагностики: status_line OK|WARN|FAIL "текст"
@@ -52,6 +79,50 @@ status_line() {
 is_tty()   { [[ -t 1 ]]; }
 tty_tput() { if is_tty; then tput "$@" 2>/dev/null || true; fi; return 0; }
 
+# na_clear — «чистый экран» без потери истории: прежнее содержимое прокручивается вверх, в
+# историю терминала, а не стирается. `clear`/`tput clear` (ncurses ≥ 6.1) шлют ещё ESC[3J и
+# стирают прокрутку целиком — вывод модуля пропадал при возврате в меню; без описания
+# терминала на сервере (TERM=xterm-kitty/ghostty без ncurses-term) tput не делал ничего, и
+# копии меню копились одна под другой. Только в терминал; высота — с управляющего терминала.
+na_clear() {
+    is_tty && [[ "${TERM:-dumb}" != dumb ]] || return 0
+    local rows
+    # SIGTTOU: на Ubuntu 26.04 stty (uutils) ещё и записывает настройки терминала, а sudo-rs держит
+    # команду конвейера в фоновой группе — `curl … | sudo bash` вставал на пустом экране навсегда
+    rows="$(trap '' TTOU; stty size </dev/tty 2>/dev/null || true)"; rows="${rows%% *}"
+    [[ "$rows" =~ ^[0-9]+$ && "$rows" -gt 0 ]] || rows=50
+    printf '%*s' "$rows" '' | tr ' ' '\n'
+    printf '\033[H'
+}
+
+# na_banner <эмодзи> <что за модуль> — шапка отчёта модуля. Экран чистится и рамка
+# рисуется только в терминале: голый `clear` пишет ESC[3J ESC[H ESC[2J и в файл, поэтому
+# `na-diagnose > report.txt` начинался с мусора. Правую границу ставит CHA (ESC[<n>G —
+# «курсор в колонку n»), а не пробелы: ширину эмодзи терминалы считают по-разному, и рамка
+# из пробелов до v4.3 «плыла» на колонку. Не терминал — одна строка без escape-кодов.
+na_banner() {
+    local t="$2" w
+    t="node-accelerator ${NA_VERSION:-?} — $t"
+    if ! is_tty || [[ "${TERM:-dumb}" == dumb ]]; then
+        printf '%s  %s\n' "$1" "$t"; return 0
+    fi
+    # NA_NO_CLEAR=1 — модуль в цепочке (install.sh all): экран не чистим, чтобы отчёт не
+    # стирал вывод предыдущих модулей
+    [[ "${NA_NO_CLEAR:-0}" == 1 ]] || na_clear
+    # ширина: ${#t} — символы в UTF-8-локали (в C — байты, рамка выйдет шире, но ровной)
+    w=$(( ${#t} + 10 )); (( w > 76 )) && w=76
+    local line; printf -v line '%*s' $(( w - 2 )) ''; line="${line// /─}"
+    printf '%b  ╭%s╮\n  │  %s  %s\033[%dG│\n  ╰%s╯%b\n' \
+        "$BOLD" "$line" "$1" "$t" $(( w + 2 )) "$line" "$NC"
+}
+
+# is_yes <ответ> — «да» в подтверждениях: y/Y/д/Д в начале. Глобом, а не `=~ ^[yYдД]`:
+# в C-локали (macOS шлёт по SSH LC_CTYPE=UTF-8, которой на Linux нет) скобка — набор
+# БАЙТОВ, «д» кладёт туда 0xD0, с которого начинается почти вся кириллица, — и «нет»
+# или «н» (клавиша Y в русской раскладке) засчитывались как «да». Глоб сравнивает «д»
+# целиком в любой локали.
+is_yes() { [[ "$1" == [yY]* || "$1" == д* || "$1" == Д* ]]; }
+
 # ─── JSON ────────────────────────────────────────────────────────────────────
 # json_escape <строка> — значение для вставки внутрь JSON-строки: экранирует \ и ",
 # переводит \n \r \t в escape-последовательности, остальные ASCII-контроль выкидывает.
@@ -61,7 +132,24 @@ json_escape() {
     local s="$1"
     s="${s//\\/\\\\}"; s="${s//\"/\\\"}"
     s="${s//$'\n'/\\n}"; s="${s//$'\r'/\\r}"; s="${s//$'\t'/\\t}"
-    printf '%s' "$s" | tr -d '\000-\010\013\014\016-\037'
+    # не-ASCII: битый байт (имя файла или строка whois в чужой кодировке) строгий парсер
+    # отвергает вместе со всем документом — выкидываем только его, кириллица остаётся
+    if [[ "$s" == *[![:ascii:]]* ]] && command -v iconv >/dev/null 2>&1; then
+        printf '%s' "$s" | tr -d '\000-\010\013\014\016-\037' | iconv -c -f UTF-8 -t UTF-8 2>/dev/null || true
+    else
+        printf '%s' "$s" | tr -d '\000-\010\013\014\016-\037'
+    fi
+}
+
+# na_int_file <файл> — целое из файла-метки (epoch) или ничего. 10#: «08» из битой метки bash
+# читает как восьмеричное, и ошибка арифметики прерывала весь `--json` — вместо документа
+# мониторинг получал текстовый отчёт с кодом 0.
+na_int_file() {
+    local v
+    [[ -r "$1" ]] || return 0
+    v="$(head -n1 "$1" 2>/dev/null | tr -d '[:space:]')"
+    [[ "$v" =~ ^[0-9]{1,15}$ ]] && echo $(( 10#$v ))
+    return 0
 }
 
 # ─── nft-наборы ──────────────────────────────────────────────────────────────
@@ -72,26 +160,131 @@ json_escape() {
 # списки, и «строка = адрес» не выполняется вовсе (issue #32/#36). Понимает v4, v6 и
 # интервалы (CIDR). Регэксп v6 требует ≥2 двоеточий — иначе матчились бы «1d»/«608ms»
 # из timeout/expires (hex-буквы).
+# Соседние адреса auto-merge склеивает, и склейку, не выровненную в сеть, nft печатает как a-b:
+# это ОДИН элемент (до v4.4 считались оба конца, а середина не была видна вовсе).
 nft_set_count() {
     local n
-    n="$(nft list set "$1" "$2" "$3" 2>/dev/null | sed -n '/elements = {/,/^[[:space:]]*}/p' \
-         | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]+)?|[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7}(/[0-9]+)?' \
-         | sort -u | wc -l | tr -d ' ')"
+    n="$(nft_set_elems "$1" "$2" "$3" | wc -l | tr -d ' ')"
     echo "${n:-0}"
 }
 # nft_set_elems <family> <table> <set> — сами адреса (по одному на строку), тем же срезом:
 # оператору важно не «сколько», а «кто».
 nft_set_elems() {
+    local v4='([0-9]{1,3}\.){3}[0-9]{1,3}' v6='[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7}'
     nft list set "$1" "$2" "$3" 2>/dev/null | sed -n '/elements = {/,/^[[:space:]]*}/p' \
-      | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]+)?|[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7}(/[0-9]+)?' \
-      | sort -u
+      | grep -oE "$v4(/[0-9]+|-$v4)?|$v6(/[0-9]+|-$v6)?" | sort -u
 }
 
-# ver_ge <a> <b> — «a ≥ b» для версий вида X.Y[.Z] (без sort -V: его нет в BSD-coreutils).
+# nft_set_replace <семейство таблицы> <таблица> <набор> — заменить содержимое набора целиком, список
+# со stdin по элементу в строке. Одной транзакцией: набор не бывает пустым ни мгновения. Два исключения,
+# оба — на Ubuntu 20.04, там замена идёт в два шага:
+#   ядро 5.4 — flush интервального набора через раз молча не делает ничего: зависит от чётности поколения
+#     правил, повтор не помогает, а сдвиг поколения пустой транзакцией — помогает. Одной транзакцией замена
+#     рапортует успех, а прежние записи остаются: нода, убранная из панели, сохраняла бы обход файрвола
+#     (с 5.10 — не воспроизводится);
+#   nft 0.9.3 — сверяет новые элементы с прежними, не замечая flush в той же транзакции, и отвергает
+#     список, в котором осталась хоть одна прежняя сеть («interval overlaps»).
+# Ошибка nft — в stderr.
+nft_set_replace() {
+    local list old="" out="" i gen="na_gen_$$"
+    list="$(paste -sd, -)"
+    if [[ ! "$(uname -r)" =~ ^([0-4]|5\.[0-9])\. ]]; then
+        out="$({ echo "flush set $1 $2 $3"; [[ -z "$list" ]] || echo "add element $1 $2 $3 { $list }"; } | nft -f - 2>&1)" && return 0
+        [[ "$out" == *"interval overlaps"* ]] || { head -n 1 <<<"$out" | cut -c 1-200 >&2; return 1; }
+    fi
+    # без снимка не начинаем: не прочитался набор — вернуть его было бы нечем
+    out="$(nft list set "$1" "$2" "$3" 2>&1)" || { head -n 1 <<<"$out" | cut -c 1-200 >&2; return 1; }
+    old="$(tr '\n\t' '  ' <<<"$out" | sed -nE 's/.*elements = \{([^}]*)\}.*/\1/p')"
+    for i in 1 2 3 4; do
+        out="$(nft flush set "$1" "$2" "$3" 2>&1)" || break
+        out="$(nft list set "$1" "$2" "$3" 2>&1)" || break
+        [[ "$out" == *"elements = {"* ]] || { out=""; break; }
+        out="набор $3 не очищается"
+        if (( i % 2 )); then nft add table inet "$gen"; else nft delete table inet "$gen"; fi 2>/dev/null || true
+    done
+    nft delete table inet "$gen" 2>/dev/null || true
+    if [[ -z "$out" ]]; then
+        [[ -n "$list" ]] || return 0
+        out="$(echo "add element $1 $2 $3 { $list }" | nft -f - 2>&1)" && return 0
+        # новое не принято — вернуть прежнее, а не оставить набор пустым
+        [[ -z "$old" ]] || echo "add element $1 $2 $3 { $old }" | nft -f - >/dev/null 2>&1 || out="прежние записи не вернулись, набор $3 пуст: $out"
+    fi
+    head -n 1 <<<"$out" | cut -c 1-200 >&2
+    return 1
+}
+
+# ip4_ok / ip6_ok <адрес[/префикс]> — настоящий адрес, а не «похоже на адрес». Регэкспа из
+# цифр и точек мало: `1.2.3.400` (опечатка в WHITELIST) уезжал в whitelist CrowdSec раньше,
+# чем `nft -c` успевал отвергнуть прогон, — и CrowdSec не поднимался после перезапуска, хотя
+# protect честно писал «ничего не применено». Октет с ведущим нулём — тоже отказ: одни
+# утилиты читают 010 как 8, другие как 10.
+ip4_ok() {
+    local a="${1%%/*}" o IFS=' '
+    [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]] || return 1
+    if [[ "$1" == */* ]]; then (( 10#${1#*/} <= 32 )) || return 1; fi
+    for o in ${a//./ }; do
+        [[ "$o" == 0 || "$o" != 0* ]] && (( o <= 255 )) || return 1
+    done
+    return 0
+}
+ip6_ok() {
+    local a="${1%%/*}" g n=0 IFS=' '
+    [[ "$1" =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ && "$a" == *:* ]] || return 1
+    if [[ "$1" == */* ]]; then (( 10#${1#*/} <= 128 )) || return 1; fi
+    # не больше одного «::», одиночное двоеточие с краю — обрывок адреса
+    [[ "$a" != *:::* && "$a" != *::*::* && "$a" != :[!:]* && "$a" != *[!:]: ]] || return 1
+    for g in ${a//:/ }; do (( ${#g} <= 4 )) || return 1; n=$((n+1)); done
+    if [[ "$a" == *::* ]]; then (( n <= 7 )); else (( n == 8 )); fi
+}
+
+# _to <секунды> <команда…> — timeout из coreutils; на урезанном боксе без него просто зовём команду.
+_to() { if command -v timeout >/dev/null 2>&1; then timeout "$@"; else shift; "$@"; fi; }
+
+# v6_full_stream — IPv6 → полная форма (8 групп по 4 цифры, нижний регистр), построчно со
+# stdin; не-IPv6 и невалидное пропускает как есть, префикс /N и диапазон a-b сохраняет. Ядро пишет SRC= в
+# полной форме, `nft list set` — в сжатой, оператор — как придётся: сравнение строк без
+# приведения не узнавало один и тот же адрес (na-report, сверка слоёв whitelist, na-fw del).
+v6_full_stream() {
+    awk '
+        function pad(g) { return substr("0000" g, length(g) + 1) }
+        function norm(a,   n, l, r, nl, nr, i, out, cnt, L, R, Q, sfx, t) {
+            sfx = ""; if ((i = index(a, "/"))) { sfx = substr(a, i); a = substr(a, 1, i - 1) }
+            a = tolower(a)
+            # хвост из IPv4 (2001:db8::192.0.2.44) — те же две последние группы
+            if (match(a, /:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)) {
+                split(substr(a, RSTART + 1), Q, ".")
+                if (Q[1] + 0 > 255 || Q[2] + 0 > 255 || Q[3] + 0 > 255 || Q[4] + 0 > 255) return a sfx
+                a = substr(a, 1, RSTART) sprintf("%02x%02x:%02x%02x", Q[1], Q[2], Q[3], Q[4])
+            }
+            # два «::» или одиночное двоеточие с краю — не адрес
+            t = a
+            if (a !~ /^[0-9a-f:]+$/ || a !~ /:/ || a ~ /:::/ || a ~ /^:[^:]/ || a ~ /[^:]:$/ || gsub(/::/, "", t) > 1) return a sfx
+            n = index(a, "::")
+            if (n) { l = substr(a, 1, n - 1); r = substr(a, n + 2)
+                     nl = (l == "" ? 0 : split(l, L, ":")); nr = (r == "" ? 0 : split(r, R, ":")) }
+            else { nl = split(a, L, ":"); nr = 0 }
+            if ((!n && nl != 8) || (n && nl + nr > 7)) return a sfx
+            for (i = 1; i <= nl; i++) if (length(L[i]) > 4) return a sfx
+            for (i = 1; i <= nr; i++) if (length(R[i]) > 4) return a sfx
+            out = ""; cnt = 0
+            for (i = 1; i <= nl; i++) out = out (cnt++ ? ":" : "") pad(L[i])
+            if (n) for (i = nl + nr; i < 8; i++) out = out (cnt++ ? ":" : "") "0000"
+            for (i = 1; i <= nr; i++) out = out (cnt++ ? ":" : "") pad(R[i])
+            return out sfx
+        }
+        # диапазон: так nft печатает набор после auto-merge
+        (i = index($0, "-")) > 1 && index($0, ":") { print norm(substr($0, 1, i - 1)) "-" norm(substr($0, i + 1)); next }
+        { print norm($0) }'
+}
+v6_full() { printf '%s\n' "$1" | v6_full_stream; }
+
+# ver_ge <a> <b> — «a ≥ b» для версий вида X.Y[.Z][-rwN] (без sort -V: его нет в BSD-coreutils).
+# -rwN — номер сборки форка: 4.5 < 4.5-rw1 < 4.5-rw2 < 4.6.
 ver_ge() {
     local -a a b; local i x y
-    IFS=. read -r -a a <<< "$1"; IFS=. read -r -a b <<< "$2"
-    for i in 0 1 2; do
+    IFS=. read -r -a a <<< "${1%%-rw*}"; IFS=. read -r -a b <<< "${2%%-rw*}"
+    [[ "$1" == *-rw* ]] && a[3]="${1##*-rw}"; [[ "$2" == *-rw* ]] && b[3]="${2##*-rw}"
+    for i in 0 1 2 3; do
         x="${a[$i]:-0}"; y="${b[$i]:-0}"
         [[ "$x" =~ ^[0-9]+$ ]] || x=0; [[ "$y" =~ ^[0-9]+$ ]] || y=0
         (( 10#$x > 10#$y )) && return 0
@@ -102,7 +295,11 @@ ver_ge() {
 
 require_root() {
     if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
-        err "Запусти от root: sudo bash $0"
+        # под curl|bash $0 — сам интерпретатор: «sudo bash $0» выходило «sudo bash bash»
+        case "$0" in
+            bash|-bash|*/bash) err "Запусти от root: curl -fsSL ${REPO_URL:-https://raw.githubusercontent.com/jestivald/node-accelerator/main}/install.sh | sudo bash" ;;
+            *) err "Запусти от root: sudo bash $0" ;;
+        esac
         exit 1
     fi
 }
@@ -171,6 +368,19 @@ cpu_psabi_level() {
     echo "$lvl"
 }
 
+# initrd_ok <версия ядра> — initrd есть и читается: недописанный файл (место в /boot кончилось) не
+# пуст, а ядро с ним останавливается на поиске корня. Таймаут: на обрезанном файле lsinitramfs Ubuntu
+# 26.04 (3cpio) крутится вечно — ровно в том случае, ради которого проверка и нужна.
+initrd_ok() {
+    [[ -s "/boot/initrd.img-$1" ]] || return 1
+    command -v lsinitramfs >/dev/null 2>&1 || return 0
+    # первый архив в initrd — микрокод процессора: файл из него одного читается без ошибок, а /init в нём нет
+    # Код lsinitramfs — отдельно: у обрезанного архива /init в списке бывает, а читается он не до конца.
+    local list
+    list="$(timeout 60 lsinitramfs "/boot/initrd.img-$1" 2>/dev/null)" || return 1
+    awk '$0 ~ /^(\.?\/)?init$/ { f = 1 } END { exit !f }' <<<"$list"
+}
+
 backup_dir() {
     local ts d
     ts="$(date +%Y%m%d-%H%M%S)"
@@ -192,35 +402,70 @@ backup_file() {
 # умирали под set -e на первой же зависимости — при живом репозитории и исправном боксе.
 # 120 с хватает, чтобы дождаться штатного прогона unattended-upgrades.
 NA_APT_LOCK_TIMEOUT="${NA_APT_LOCK_TIMEOUT:-120}"
+# na_pkg_term — TERM для maintainer-скриптов пакетов. postinst баунсера CrowdSec идёт под
+# `set -e` и зовёт `tput setaf`: без TERM (cron, systemd-run, ansible, `ssh host cmd`) или с
+# dumb/vt100 он падал на первой же цветной строке, пакет застревал half-configured — и ломал
+# ВЕСЬ apt на ноде до ручного `dpkg --configure -a`. Терминал с цветом оставляем как есть.
+na_pkg_term() {
+    case "${TERM:-}" in ""|dumb|unknown|vt[0-9]*|linux-m) echo xterm; return 0 ;; esac
+    if command -v tput >/dev/null 2>&1 && ! tput -T "$TERM" setaf 1 >/dev/null 2>&1; then echo xterm
+    else echo "$TERM"; fi
+}
+# na_apt <аргументы apt-get> — неинтерактивно, с ожиданием чужого dpkg-лока и годным TERM.
+na_apt() {
+    DEBIAN_FRONTEND=noninteractive TERM="$(na_pkg_term)" \
+        apt-get -o "DPkg::Lock::Timeout=$NA_APT_LOCK_TIMEOUT" "$@"
+}
+# na_dpkg_repair — докрутить то, что прошлый прогон оставил half-configured.
+na_dpkg_repair() { DEBIAN_FRONTEND=noninteractive TERM="$(na_pkg_term)" dpkg --configure -a >/dev/null 2>&1 || true; }
+# pkg_ok <пакет> — стоит и настроен. `dpkg -s` отвечает 0 и про half-configured, а `ii` не
+# узнаёт удерживаемый пакет (`apt-mark hold` → «hi»): смотрим фактическое состояние.
+pkg_ok() { [[ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null || true)" == installed ]]; }
 apt_install() {
-    local -a lk=(-o "DPkg::Lock::Timeout=$NA_APT_LOCK_TIMEOUT")
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get "${lk[@]}" update -qq 2>/dev/null || true
-    if ! apt-get "${lk[@]}" install -y -qq --no-install-recommends "$@" >/dev/null 2>&1; then
+    # Всё стоит — в сеть не ходим: если хоть один репозиторий ноды не отвечает, `apt-get update` ждёт его по две
+    # минуты, и так на каждом ре-ране. Заодно ре-ран не обновляет пакеты, о которых его не просили.
+    local p all=1
+    for p in "$@"; do pkg_ok "$p" || { all=0; break; }; done
+    [[ "$all" == 0 ]] || return 0
+    na_apt update -qq 2>/dev/null || true
+    if ! na_apt install -y -qq --no-install-recommends "$@" >/dev/null 2>&1; then
         # Прерванный прошлый прогон / битый dpkg — частый кейс на чужих нодах:
         # dpkg --configure -a + `apt-get -f install` чинят состояние, затем один ретрай.
         warn "apt install $*: первая попытка не прошла — чиню dpkg и повторяю"
-        dpkg --configure -a >/dev/null 2>&1 || true
-        apt-get "${lk[@]}" install -y -qq -f >/dev/null 2>&1 || true
-        apt-get "${lk[@]}" update -qq 2>/dev/null || true
-        apt-get "${lk[@]}" install -y -qq --no-install-recommends "$@" >/dev/null
+        na_dpkg_repair
+        na_apt install -y -qq -f >/dev/null 2>&1 || true
+        na_apt update -qq 2>/dev/null || true
+        na_apt install -y -qq --no-install-recommends "$@" >/dev/null || {
+            local rc=$?
+            [[ "${OS_ID:-}:${OS_VER:-}" != debian:11 ]] || warn "Debian 11 снята с поддержки 31.08.2026: пакеты из её репозиториев убирают (отсюда 404). Обнови систему до Debian 12/13 или поправь источники в /etc/apt/sources.list"
+            return "$rc"
+        }
     fi
 }
 
+# confirm <вопрос> — да/нет из stdin. EOF (Ctrl+D, stdin не терминал) — «нет», а не
+# падение под set -e посреди модуля.
 confirm() {
-    local prompt="${1:-Продолжить?} [y/N]: " ans
-    read -r -p "$prompt" ans
-    [[ "$ans" =~ ^[yYдД] ]]
+    local prompt="${1:-Продолжить?} [y/N]: " ans=""
+    read -r -p "$prompt" ans || { echo; return 1; }
+    is_yes "$ans"
 }
 
 # Основной интерфейс по default route — токен ПОСЛЕ `dev`, а не пятое поле: `$5` верен
 # только для `default via <gw> dev <if> …`. На OpenVZ маршрут без шлюза
 # (`default dev venet0 scope link`) давал «scope», а у multipath (`default proto static
 # … nexthop via … dev eth0 …`) — мусор; дальше это имя шло в RPS, NIC-tune и diagnose.
+# Нода без IPv4 (default route только v6): имя берём оттуда — иначе protect оставался без
+# анти-спуфа и без допуска DHCPv6-ответов, а optimize пропускал настройку карты.
 default_iface() {
-    # awk дочитывает вход до конца (без exit): под pipefail ранний выход дал бы SIGPIPE у ip
-    ip -o -4 route show default 2>/dev/null \
-        | awk '!f { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i+1); f = 1; break } }'
+    local fam dev
+    for fam in -4 -6; do
+        # awk дочитывает вход до конца (без exit): под pipefail ранний выход дал бы SIGPIPE у ip
+        dev="$(ip -o "$fam" route show default 2>/dev/null \
+            | awk '!f { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i+1); f = 1; break } }' || true)"
+        [[ -n "$dev" ]] && { echo "$dev"; return 0; }
+    done
+    return 0
 }
 
 # systemd-интервал ("5min"/"12h"/"90s"/"2d"/"300") → секунды. Для расчёта возраста
@@ -230,6 +475,7 @@ systime_to_s() {
     n="$(printf '%s' "$v" | grep -oE '^[0-9]+')" || true
     [[ -n "$n" ]] || { echo 0; return; }
     u="${v#"$n"}"
+    n=$(( 10#$n ))   # «08min» для systemd — 8 минут, а для bash — ошибка восьмеричного числа
     case "$u" in
         ""|s|sec) echo "$n";;
         m|min)    echo $((n*60));;
@@ -302,6 +548,11 @@ ssh_session_port() {
     p="$(printf '%s' "$p" | awk '{print $4}')"
     [[ "$p" =~ ^[0-9]+$ ]] && (( p>=1 && p<=65535 )) && echo "$p"
 }
+
+# Ключи репозиториев: 5 секунд на соединение не хватало там, где резолвер теряет первый
+# ответ (glibc ждёт повтора ровно 5 с) — `Resolving timed out after 5001 ms` при живом DNS, и
+# ядро с CrowdSec не ставились с первого раза. Запас на повтор резолва + два повтора curl.
+NA_CURL_RETRY=(-fsSL --connect-timeout 15 --max-time 45 --retry 2 --retry-delay 2)
 
 # import_pinned_key <файл-с-ключом> <полный-fpr> <keyring-на-выходе>
 # Кладёт в keyring РОВНО пиненый ключ. Почему не `gpg --dearmor` всего ответа: apt по
@@ -399,10 +650,62 @@ detect_node_port() {
 
 STATE_DIR=/var/lib/node-accelerator
 CONF_DIR=/etc/node-accelerator
+
+# na_safety_pid <pid-файл> — PID живого запасного таймера сейфти (nohup-ветка без systemd-run)
+# или ничего. Файл переживает ребут и аварийный выход, а его номер достаётся постороннему
+# процессу: до v4.4 protect и rollback слали ему SIGTERM, а diagnose пугал «ВЗВЕДЁН».
+# `kill -0 0` к тому же проверяет СВОЮ группу процессов, то есть всегда «жив».
+na_safety_pid() {
+    local p
+    [[ -f "$1" && ! -L "$1" ]] || return 1
+    p="$(head -n1 "$1" 2>/dev/null | tr -d '[:space:]')"
+    [[ "$p" =~ ^[1-9][0-9]*$ ]] && kill -0 "$p" 2>/dev/null || return 1
+    [[ "$(ps -o args= -p "$p" 2>/dev/null || true)" == *na-fw-safety-revert* ]] || return 1
+    echo "$p"
+}
+
+# na_confirm_cmd — чем подтвердить доступ на ЭТОЙ ноде: `na-fw confirm` есть с v4.4, а диагностика
+# и меню бывают новее поставленного protect.
+na_confirm_cmd() {
+    if grep -q '^    confirm)' /usr/local/sbin/na-fw 2>/dev/null; then echo "na-fw confirm"
+    else echo "systemctl stop na-fw-safety.timer"; fi
+}
+
+# na_lock <optimize|protect> — один исполнитель на модуль: protect, na-fw и rollback меняют одни
+# и те же файлы и таблицы. Файл лока не удаляется никогда: после удаления имени следующий
+# прогон берёт замок на НОВЫЙ inode и идёт параллельно с тем, кто держит старый. rc=1 — занят.
+na_lock() {
+    [[ "${NA_NO_LOCK:-0}" != "1" ]] && command -v flock >/dev/null 2>&1 && mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    # номер — наружу: фоновый процесс, унаследовавший его, держал бы замок и после нашего выхода
+    # (закрывать: `cmd {NA_LOCK_FD}>&- &`)
+    { exec {NA_LOCK_FD}>"$STATE_DIR/$1.lock"; } 2>/dev/null || return 0
+    flock -n "$NA_LOCK_FD"
+}
 # Куда install.sh кладёт скрипты для постоянных CLI-обёрток (na-diagnose / na-report).
 # curl|bash гоняет модули из временной папки → без персиста на ноде НЕ остаётся
 # стабильной команды для мониторинга/повторного прогона. Снимается rollback'ом.
 NA_LIB_DIR=/usr/local/lib/node-accelerator
+
+# reboot_pending — optimize поставил ядро/параметры загрузки, а перезагрузки с тех пор не
+# было. Маркер `reboot_needed=1` пишет optimize, и никто его не снимает: после ребута JSON
+# продолжал отдавать true (аудит флота: 9 нод уже на XanMod, а мониторинг ждал ребута).
+# Сверяем с ТЕКУЩЕЙ загрузкой: boot_id из маркера (v4.1.3+) или, для старых маркеров,
+# время загрузки (btime) против installed_at. Не разобрать — как раньше, верим маркеру.
+# Общий для diagnose и шапки меню install.sh.
+reboot_pending() {
+    local f="$STATE_DIR/optimize.installed" bid cur inst inst_s bt
+    [[ -f "$f" ]] || return 1
+    grep -q '^reboot_needed=1' "$f" 2>/dev/null || return 1
+    bid="$(awk -F= '/^boot_id=/{print $2; exit}' "$f" 2>/dev/null)"
+    cur="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+    if [[ -n "$bid" && -n "$cur" ]]; then [[ "$bid" == "$cur" ]]; return; fi
+    inst="$(awk -F= '/^installed_at=/{print $2; exit}' "$f" 2>/dev/null)"
+    [[ -n "$inst" ]] || return 0   # `date -d ""` = сегодняшняя полночь — не дата установки
+    inst_s="$(date -d "$inst" +%s 2>/dev/null)" || return 0
+    bt="$(awk '/^btime /{print $2; exit}' /proc/stat 2>/dev/null)"
+    [[ "$inst_s" =~ ^[0-9]+$ && "$bt" =~ ^[0-9]+$ ]] || return 0
+    (( bt < inst_s ))
+}
 
 # ─── Персист конфига ноды ─────────────────────────────────────────────────────
 # Зачем: тулкит параметризуется через ENV. Без персиста ре-ран модуля БЕЗ ENV
@@ -503,7 +806,8 @@ save_conf() {
     local f="$1"; shift
     local dir k v tmp _o _n _v _w
     dir="$(dirname "$f")"; mkdir -p "$dir"
-    tmp="$(mktemp "${TMPDIR:-/tmp}/na-conf.XXXXXX")" || return 1
+    # временный файл — рядом: из /tmp на другой ФС `mv` был бы копированием, а не заменой
+    tmp="$(mktemp "$dir/.na-conf.XXXXXX")" || return 1
     {
         echo "# node-accelerator — сохранённый конфиг ноды @ $(date -Is)"
         echo "# na_version=${NA_VERSION:-?}"
@@ -514,8 +818,11 @@ save_conf() {
             case "$v" in
                 # обратный слэш в конце значения экранировал бы закрывающую кавычку — и
                 # load_conf на следующем прогоне падал бы на синтаксисе всего файла
+                # предупреждение — в stderr: stdout этого блока и есть файл, и до v4.4 строка
+                # «[!] … (спецсимволы …)» ложилась в сам conf — следующий прогон падал на нём
+                # с «syntax error near unexpected token `('», пока файл не правили руками
                 *'"'*|*'`'*|*'$'*|*'}'*|*'\'*|*$'\n'*)
-                    warn "node.conf: пропускаю $k (спецсимволы в значении)"; continue;;
+                    warn "$(basename "$f"): пропускаю $k (спецсимволы в значении)" >&2; continue;;
             esac
             if [[ " $NA_CONF_EMPTY_OK " == *" $k "* ]]; then
                 printf ': "${%s=%s}"\n' "$k" "$v"      # пустое из ENV переживает чтение
@@ -536,6 +843,10 @@ save_conf() {
             [[ " $* " == *" $k "* ]] && echo "# explicit: $k"
         done
     } > "$tmp"
+    # этот файл следующий прогон исполнит через `.` — битый не публикуем
+    if ! bash -n "$tmp" 2>/dev/null; then
+        rm -f "$tmp"; err "$(basename "$f"): собранный конфиг не читается bash — прежний оставлен"; return 1
+    fi
     chmod 0600 "$tmp"
     mv -f "$tmp" "$f"
 }
